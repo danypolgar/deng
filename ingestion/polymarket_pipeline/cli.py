@@ -29,9 +29,14 @@ def resolve_window(
     if start is None:
         lookback_start = now - timedelta(days=settings.lookback_days)
         if watermark is None:
-            start = lookback_start
+            start = lookback_start  # first run: backfill LOOKBACK_DAYS
         else:
-            start = max(watermark - timedelta(minutes=settings.overlap_minutes), lookback_start)
+            # Always continue at the watermark, even after a long pause. Capping the start at
+            # LOOKBACK_DAYS would silently skip the markets that closed in between.
+            start = watermark - timedelta(minutes=settings.overlap_minutes)
+            if start < lookback_start:
+                log.warning("Last successful run ended %s, more than %d days ago: catching up the whole gap "
+                            "(slower, uses the endDate fallback)", watermark.isoformat(), settings.lookback_days)
     if start >= end:
         raise SystemExit(f"Invalid window: start {start.isoformat()} is not before end {end.isoformat()}")
     return start, end

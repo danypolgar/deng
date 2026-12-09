@@ -56,6 +56,12 @@ class GcpStore:
         job = self.bq.query(sql, job_config=config)
         return list(job.result())
 
+    def _object_name(self, now: datetime) -> str:
+        # Run id + write time: every write is a new object, so nothing in the lake is ever
+        # overwritten - not by a Kestra retry (same execution id) and not by two manual runs
+        # (RUN_ID defaults to "manual"). Staging keeps the latest (non-empty) record.
+        return f"{self.run_id}__{now.strftime('%Y%m%dT%H%M%S%fZ')}"
+
     def _table(self, dataset: str, name: str) -> str:
         return f"`{self.project}.{dataset}.{name}`"
 
@@ -93,7 +99,7 @@ class GcpStore:
         return rows[0]["wm"]
 
     def save_markets(self, markets: list[dict]) -> int:
-        """One NDJSON object per run and ingest date. A retry of the same run overwrites it."""
+        """One new NDJSON object per call (append-only lake)."""
         now = datetime.now(timezone.utc)
         lines = [
             json.dumps({
@@ -105,7 +111,7 @@ class GcpStore:
             })
             for m in markets
         ]
-        path = f"raw/markets/ingest_date={now.date().isoformat()}/{self.run_id}.jsonl"
+        path = f"raw/markets/ingest_date={now.date().isoformat()}/{self._object_name(now)}.jsonl"
         self.bucket.blob(path).upload_from_string("\n".join(lines) + "\n", content_type="application/x-ndjson")
         log.info("Wrote %d market(s) to gs://%s/%s", len(lines), self.bucket.name, path)
         return len(lines)
@@ -140,7 +146,8 @@ class GcpStore:
             "point_count": len(payload.get("history") or []),
             "payload": json.dumps(payload, separators=(",", ":")),
         }
-        path = f"raw/price_history/ingest_date={now.date().isoformat()}/{_SAFE_NAME.sub('_', market_id)}__{self.run_id}.json"
+        path = (f"raw/price_history/ingest_date={now.date().isoformat()}/"
+                f"{_SAFE_NAME.sub('_', market_id)}__{self._object_name(now)}.json")
         self.bucket.blob(path).upload_from_string(json.dumps(record) + "\n", content_type="application/x-ndjson")
 
     def log_run(self, *, step, status, started_at, window_start=None, window_end=None, incremental=False,

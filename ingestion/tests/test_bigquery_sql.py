@@ -1,5 +1,5 @@
 """Offline checks of the BigQuery SQL (no GCP needed). The BigQuery SQL itself runs against
-a real project in the end-to-end verification (README 9.11)."""
+a real project in the end-to-end verification (README 10.11)."""
 
 import re
 from pathlib import Path
@@ -43,3 +43,33 @@ def test_every_curated_table_has_build_view_published_table_and_checks():
 
 def test_lake_object_names_are_safe():
     assert gcp._SAFE_NAME.sub("_", "4Xy/../a b") == "4Xy_.._a_b"
+
+
+class _FakeBucket:
+    name = "bucket"
+
+    def __init__(self):
+        self.objects = {}
+
+    def blob(self, path):
+        bucket = self
+
+        class Blob:
+            def upload_from_string(self, data, content_type=None):
+                bucket.objects[path] = data
+        return Blob()
+
+
+def test_lake_writes_never_overwrite():
+    # Two manual runs (same default RUN_ID) and a retry must each add new objects.
+    store = gcp.GcpStore.__new__(gcp.GcpStore)
+    store.settings, store.run_id, store.bucket = Settings(run_id="manual"), "manual", _FakeBucket()
+    market = {"id": "1", "closedTime": "2026-12-01 12:00:00+00"}
+    store.save_markets([market])
+    store.save_markets([market])
+    store.save_price_history("1", "tok", {"history": [{"t": 1, "p": 0.5}]})
+    store.save_price_history("1", "tok", {"history": []})
+    names = list(store.bucket.objects)
+    assert len(names) == 4 and len(set(names)) == 4
+    assert sum(n.startswith("raw/markets/ingest_date=") and n.endswith(".jsonl") for n in names) == 2
+    assert sum(n.startswith("raw/price_history/ingest_date=") and "/1__manual__" in n for n in names) == 2

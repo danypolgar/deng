@@ -41,10 +41,13 @@ def test_window_incremental_uses_watermark_minus_overlap():
     assert start == wm - timedelta(minutes=s.overlap_minutes)
 
 
-def test_window_watermark_capped_at_lookback():
+def test_window_after_long_pause_continues_at_watermark():
+    # No run for longer than LOOKBACK_DAYS: the window still starts at the watermark, so the
+    # markets that closed during the pause are not skipped.
     s = Settings()
-    start, end = resolve_window(None, None, datetime(2000, 1, 1, tzinfo=UTC), s)
-    assert end - start <= timedelta(days=s.lookback_days, seconds=5)
+    wm = datetime.now(UTC) - timedelta(days=s.lookback_days + 15)
+    start, _ = resolve_window(None, None, wm, s)
+    assert start == wm - timedelta(minutes=s.overlap_minutes)
 
 
 def test_window_end_never_in_future_and_invalid_window_rejected():

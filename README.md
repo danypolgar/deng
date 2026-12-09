@@ -152,7 +152,7 @@ Every Kestra task starts a container from the same image, `deng-pipeline:latest`
 |---|---|---|---|
 | Schedule | daily | **daily** (02:00 UTC), incremental | Unchanged. During development we tried every 5 minutes: 288 runs/day, most loading 0 markets. The analysis uses daily prices and day-based horizons, and only ~30–40 in-scope markets close per day, so fresher data changes no result. A daily run also gives new markets a few hours to settle disputes. |
 | Initial backfill | 12 months | **30 days** (`LOOKBACK_DAYS`) | A reviewer can reproduce the backfill in about 10 minutes (~1,000 price-history calls plus ~250–1,000 market pages, instead of ~15,000 calls) |
-| Incremental key | `closedTime` of the previous day | **watermark** = end of the last successful *incremental* market window (`raw.ingestion_log.incremental`), minus a 15-minute overlap | Independent of the schedule: missed or failed runs are covered by the next run; the overlap catches markets that show up in the API late. Manual windows (reruns, backfills) do not move the watermark, so they cannot hide a gap before them |
+| Incremental key | `closedTime` of the previous day | **watermark** = end of the last successful *incremental* market window (`raw.ingestion_log.incremental`), minus a 15-minute overlap | Independent of the schedule: missed or failed runs are covered by the next run, also after a pause longer than `LOOKBACK_DAYS` (the window then starts at the watermark, not at the look-back limit, and a warning is logged); the overlap catches markets that show up in the API late (Gamma's CDN caches answers for 5 minutes, less than the 15-minute overlap). Manual windows (reruns, backfills) do not move the watermark, so they cannot hide a gap before them |
 
 ### Docker setup
 
@@ -177,7 +177,7 @@ Every Kestra task starts a container from the same image, `deng-pipeline:latest`
 | Concern | Implementation |
 |---|---|
 | **Modularity** | `http_client.py` (throttling, retries), `doh.py` (DNS-over-HTTPS for the API hosts), `gamma.py` (markets), `clob.py` (prices), `db.py` (all SQL access), `cli.py` (commands) |
-| **Full vs. incremental** | Incremental by default. The first run has no watermark and therefore backfills `LOOKBACK_DAYS`. Only runs with an empty `window_start` set the watermark: until one of them succeeds, every incremental run backfills `LOOKBACK_DAYS` again. Closed markets do not change, so a full reload is never needed. |
+| **Full vs. incremental** | Incremental by default. The first run has no watermark and therefore backfills `LOOKBACK_DAYS`. Only runs with an empty `window_start` set the watermark: until one of them succeeds, every incremental run backfills `LOOKBACK_DAYS` again. After that, an incremental run always continues at the watermark, however long ago it is, so a long pause leaves no gap. Closed markets do not change, so a full reload is never needed. |
 | **Load window** | `ingest-markets` loads markets with `window_start ≤ closedTime < window_end`, paging newest-first by `closedTime` and stopping at the first page older than the window. If Gamma's query timeout stops the paging before `window_start`, the rest of the window is read in 7-day `endDate` slices and deduplicated by `market_id`. |
 | **Idempotency** | `raw.markets` upserts on `market_id`; `raw.price_history` replaces one row per market; marts are rebuilt from staging. Running the same window twice gives the same tables. |
 | **Price step** | Without a window: fetches every in-scope market that has **no price history yet**, plus markets whose history came back **empty** (up to 3 attempts, counted in `raw.price_history.fetch_attempts`). This is self-healing: a market that failed is retried by the next run. With a window: refetches all in-scope markets closed in that window. |
@@ -234,8 +234,8 @@ Source: [`docs/architecture-v1.0.mmd`](docs/architecture-v1.0.mmd). GitHub rende
 
 **Production path.** The Kestra flow `polymarket_pipeline_gcp` runs the same four CLI commands as at the midterm, in the same image. The only difference is `STORAGE_BACKEND=gcp`. Every task container gets the GCP credentials file mounted read-only:
 
-1. `ingest_markets` pages through Gamma and writes **one NDJSON object per run** to `gs://<bucket>/raw/markets/ingest_date=YYYY-MM-DD/<execution id>.jsonl`. Each line holds `market_id`, `closed_time`, `run_id`, `ingested_at` and the unchanged API record as JSON text.
-2. `ingest_prices` writes **one object per market and run** to `gs://<bucket>/raw/price_history/ingest_date=…/<market_id>__<execution id>.json`.
+1. `ingest_markets` pages through Gamma and writes **one NDJSON object per run** to `gs://<bucket>/raw/markets/ingest_date=YYYY-MM-DD/<run id>__<write time>.jsonl` (run id = Kestra execution id). Each line holds `market_id`, `closed_time`, `run_id`, `ingested_at` and the unchanged API record as JSON text.
+2. `ingest_prices` writes **one object per market and run** to `gs://<bucket>/raw/price_history/ingest_date=…/<market_id>__<run id>__<write time>.json`.
 3. `transform` runs in BigQuery. It **writes** each curated table as a candidate (`staging.candidate_*`) from its build view (`staging.build_*`) and **audits** the candidates with the data-quality checks. If every error-level check passes, it **publishes** all three tables to `marts` in **one multi-statement transaction**. Otherwise `marts` is not touched, the candidates stay in `staging` for inspection, and the task fails.
 4. `dq_check` runs the same checks on the published tables (`marts.dq_results`).
 
@@ -260,7 +260,7 @@ The API responses go from the task container straight to GCS, with no local file
 | Area | v0.2 (midterm) | v1.0 (final) | Why |
 |---|---|---|---|
 | Storage | PostgreSQL | **GCS lake + BigQuery** (production). PostgreSQL kept as `STORAGE_BACKEND=postgres` for development and the SQL integration tests | The course requires cloud storage for production. The local path stays useful: fast tests, no cloud costs, offline development. Both backends implement the same `Store` interface ([`store.py`](ingestion/polymarket_pipeline/store.py)), so `cli.py` is the same for both. |
-| Lake layout | – (v0.1 plan: one partition per load date, overwritten) | **Append-only** objects under `ingest_date=` partitions. Object names contain the Kestra execution id. Staging keeps the **latest** record per market. | Overwriting a load-date partition would lose markets that an earlier run of the same day loaded. Append-only keeps a full audit trail of every fetch and needs no deletes. A Kestra retry writes the same object names again, and the dedup in staging makes reruns idempotent ([10.11](#1011-run-the-production-pipeline-on-google-cloud) step 13). |
+| Lake layout | – (v0.1 plan: one partition per load date, overwritten) | **Append-only** objects under `ingest_date=` partitions. Object names contain the run id (Kestra execution id, or `manual`) **and the write time**, so no write ever replaces an object. Staging keeps the **latest** record per market (for prices: the latest non-empty one). | Overwriting would lose data: a load-date partition holds markets from several runs, and two manual runs on the same day (both `manual`) or a Kestra retry would otherwise replace each other's objects. Append-only keeps a full audit trail of every fetch and needs no deletes. Reruns and retries only add objects, and the dedup in staging makes them idempotent ([10.11](#1011-run-the-production-pipeline-on-google-cloud) step 13). |
 | Raw layer in BigQuery | – | **External tables** over the lake (hive-partitioned by `ingest_date`) | The lake stays the only copy of the raw data, so no load job can get out of sync with it. At ~80 MB, a full scan costs nothing. At a larger scale we would load the data into native partitioned raw tables (see [Known limitations](#12-known-limitations)). |
 | Transformation tool | v0.1 plan: dbt | **Plain BigQuery SQL** ([`transformations/sql/bigquery/`](transformations/sql/bigquery/)) run by the same CLI | The same rules as the PostgreSQL SQL, file by file, and the same publish-only-if-checks-pass behaviour. dbt would add a second tool and project layout without a feature we need at this size (we already have tests, checks and a run log). |
 | Publishing | one PostgreSQL transaction | **Write-audit-publish**: candidate tables, then checks, then one BigQuery transaction (`DELETE` + `INSERT` for all three tables) | BigQuery DDL cannot run inside a transaction, so the rebuild happens beforehand in candidate tables. Analysts never see a half-published or failing state, and the three tables always come from the same build. |
@@ -296,7 +296,7 @@ The final model is in BigQuery. It is a **star schema**: two fact tables share t
 | `staging.stg_price_history` | staging · view | one market × price point | Typed price series |
 | **`marts.dim_market`** | mart · **dimension** | one in-scope binary market | Question, event, category, tags, dates, volume, resolved **outcome** (0/1) |
 | **`marts.fct_market_snapshot`** | mart · **fact** | one in-scope market × one horizon (30/7/1 days before close) | Measures: `implied_prob`, `squared_error`, `staleness_hours`, `prob_bucket`. **The core table for calibration and the ML training set** (features at the horizon → `outcome` label). |
-| **`marts.fct_price_daily`** | mart · **fact** | one in-scope market × one day | Daily Yes price and `days_to_close`, for price trajectories and ML features beyond the three fixed horizons |
+| **`marts.fct_price_daily`** | mart · **fact** | one in-scope market × one day | Daily Yes price and `days_to_close`, for price trajectories and ML features beyond the three fixed horizons. The price of a day is CLOB's daily point at **00:00 UTC**, i.e. the price at the start of that day (checked against minute prices: 233 of 233 days with a price move) |
 | `marts.mart_calibration_summary` | mart · view | one category × horizon × 10% probability bucket (+ `category = 'all'`) | Market count, mean implied probability, observed frequency, calibration gap, Brier score. Directly answers the analyst questions in [section 1](#1-problem-and-use-case). |
 | `marts.dq_results` | mart · view | one data-quality check | Failing-row count and severity on the published tables |
 
@@ -338,7 +338,7 @@ What the data product answers today: 1,039 in-scope markets that closed between 
 | 7 days | 1,039 | 0.042 | 0.072 |
 | 1 day | 1,039 | 0.033 | 0.047 |
 
-(30 days has fewer rows: markets without a price within 3 days before the horizon get no snapshot.)
+(30 days has fewer rows: 60 markets have no price within 3 days before the horizon. 57 of them were open only just over 30 days, so their first daily price comes after the 30-day horizon; 3 had no trade for more than 3 days.)
 
 **Are politics markets better calibrated than crypto markets? Yes, at every horizon.**
 
@@ -544,7 +544,7 @@ The numbers change with the day of the backfill.
    ```bash
    docker compose run --rm test
    ```
-   **Result:** `39 passed`. 21 are unit tests (4 of them check the BigQuery SQL offline: same tag map as PostgreSQL, every placeholder filled in, every curated table has a build view and a published table). 18 are SQL integration tests: they make a temporary database, load fixture markets with known correct results, run the real SQL files and delete the database after the test.
+   **Result:** `40 passed`. 22 are unit tests (5 of them check the GCP backend offline: same tag map as PostgreSQL, every placeholder filled in, every curated table has a build view and a published table, lake writes never overwrite). 18 are SQL integration tests: they make a temporary database, load fixture markets with known correct results, run the real SQL files and delete the database after the test.
 
 > **Note:** The `test` service uses the `test` stage of the Dockerfile (runtime image + pytest + tests). `docker compose up` does not start it.
 
@@ -763,7 +763,8 @@ select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTIT
   - Tested with Swisscom DNS (`--dns 195.186.1.111`): without DoH the host resolves to the block page, with DoH the API answers.
   - Set `DOH_URL=` (empty) in `.env` to turn it off.
 - **Single platform:** markets are one platform's view (Polymarket only). Results may not generalise to other prediction markets.
-- **Daily prices:** calibration is measured on daily prices (`fidelity=1440`), not intraday prices.
+- **Daily prices:** calibration is measured on daily prices (`fidelity=1440`), not intraday prices. A daily point is the price at 00:00 UTC, so a snapshot's price is up to ~24 h older than its horizon (column `staleness_hours`). No look-ahead: the point does not contain the trading of the day it is stamped with.
+- **30-day horizon misses short markets:** a market open only just over 30 days has no daily price before its 30-day horizon (57 of 1,039 markets). The 30-day results are therefore slightly tilted towards longer-running markets.
 - **Close vs. resolution:** horizons are measured from `closedTime`. Many markets are effectively decided before they close (prices already near 0 or 1), so the 1-day horizon looks very well calibrated; the 7- and 30-day horizons are more informative.
 - **Small sample:** 30 days give ~1,000 markets (crypto only ~60). Several category × horizon × bucket cells have fewer than 30 markets and should not be over-interpreted. A longer `LOOKBACK_DAYS` gives more data at the cost of a longer backfill.
 - **Narrow topic scope:** sports and every market outside politics, crypto and economics are excluded (~16% of the otherwise in-scope markets, mostly AI/tech). The category comes from a hand-maintained tag list, so a relevant market with an unmapped tag is excluded too; check `staging.stg_markets where exclusion_reason = 'out_of_scope_category'`.
