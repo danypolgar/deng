@@ -1,8 +1,9 @@
 -- Core table for calibration research.
--- Grain: one in-scope resolved market x one horizon (30, 7 or 1 days before close).
+-- Grain: one in-scope resolved market x one horizon (30, 7 or 1 days before decision_time).
 --
+-- decision_time = the scheduled end or the close, whichever comes first (10_staging.sql).
 -- implied_prob is the last Yes-token price observed strictly BEFORE the horizon
--- timestamp (closed_time - horizon), so no information from after the horizon leaks
+-- timestamp (decision_time - horizon), so no information from after the horizon leaks
 -- in. Prices older than 3 days at the horizon are treated as missing (illiquid
 -- market) and the market x horizon row is left out.
 --
@@ -17,7 +18,8 @@ create table if not exists marts.fct_market_snapshot (
     question        text          not null,
     category        text          not null,
     closed_time     timestamptz   not null,
-    horizon_ts      timestamptz   not null,   -- closed_time - horizon_days
+    decision_time   timestamptz,              -- scheduled end or close, whichever comes first
+    horizon_ts      timestamptz   not null,   -- decision_time - horizon_days
     price_ts        timestamptz   not null,   -- time of the price used
     staleness_hours numeric       not null,   -- horizon_ts - price_ts
     implied_prob    numeric       not null,   -- Yes price in [0, 1]
@@ -28,15 +30,17 @@ create table if not exists marts.fct_market_snapshot (
     built_at        timestamptz   not null default now(),
     primary key (market_id, horizon_days)
 );
+-- Added after v0.2 (existing databases get it here).
+alter table marts.fct_market_snapshot add column if not exists decision_time timestamptz;
 
 delete from marts.fct_market_snapshot;
 
 insert into marts.fct_market_snapshot (
-    market_id, horizon_days, event_id, question, category, closed_time, horizon_ts,
+    market_id, horizon_days, event_id, question, category, closed_time, decision_time, horizon_ts,
     price_ts, staleness_hours, implied_prob, prob_bucket, outcome, squared_error, volume_usd
 )
 with horizons as (
-    select m.*, h.horizon_days, m.closed_time - make_interval(days => h.horizon_days) as horizon_ts
+    select m.*, h.horizon_days, m.decision_time - make_interval(days => h.horizon_days) as horizon_ts
       from staging.stg_markets m
      cross join (values (30), (7), (1)) as h (horizon_days)
      where m.in_scope
@@ -61,6 +65,7 @@ select
     h.question,
     h.category,
     h.closed_time,
+    h.decision_time,
     h.horizon_ts,
     lp.price_ts,
     round(extract(epoch from h.horizon_ts - lp.price_ts) / 3600.0, 2),

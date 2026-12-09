@@ -163,7 +163,7 @@ services:
       ENV_CLOB_WORKERS: ${CLOB_WORKERS:-4}
       ENV_REQUEST_INTERVAL_SECONDS: ${REQUEST_INTERVAL_SECONDS:-0.05}
       ENV_DOH_URL: ${DOH_URL-https://1.1.1.1/dns-query}
-      # Production flow (polymarket_pipeline_gcp). Empty until terraform has run; see README 9.11.
+      # Production flow (polymarket_pipeline_gcp). Empty until terraform has run; see README 10.11.
       ENV_GCP_PROJECT: ${GCP_PROJECT:-}
       ENV_GCS_BUCKET: ${GCS_BUCKET:-}
       ENV_BQ_LOCATION: ${BQ_LOCATION:-europe-west6}

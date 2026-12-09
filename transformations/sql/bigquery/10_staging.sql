@@ -103,14 +103,20 @@ enriched AS (
         END                                                                  AS outcome,   -- NULL = not a clean 0/1 resolution
         EXISTS (SELECT 1 FROM UNNEST(p.tags) AS t WHERE t IN ('sports', 'esports')) AS is_sports,
         COALESCE(c.category, 'other')                                        AS category,
-        TIMESTAMP_DIFF(p.closed_time, p.start_time, SECOND) / 86400.0        AS days_open
+        -- Reference time of the horizons: the scheduled end (endDate) or the close, whichever
+        -- comes first. closedTime is often weeks after the event (e.g. elections that close
+        -- after certification), when the outcome is already known. Never later than the close,
+        -- so it cannot add look-ahead; no endDate -> the close.
+        LEAST(p.closed_time, COALESCE(p.end_time, p.closed_time))           AS decision_time,
+        TIMESTAMP_DIFF(LEAST(p.closed_time, COALESCE(p.end_time, p.closed_time)), p.start_time, SECOND)
+            / 86400.0                                                        AS days_open   -- open before decision_time
     FROM parsed p
     LEFT JOIN categories c USING (market_id)
 ),
 scoped AS (
     SELECT
         e.market_id, e.event_id, e.event_title, e.question, e.slug, e.condition_id,
-        e.category, e.tags, e.start_time, e.end_time, e.closed_time, e.days_open,
+        e.category, e.tags, e.start_time, e.end_time, e.closed_time, e.decision_time, e.days_open,
         e.volume_usd, e.neg_risk, e.resolution_status, e.outcomes, e.outcome_prices,
         e.yes_token_id, e.outcome,
         -- Scope rules (README section 3). Order matters: the first failing rule is reported.

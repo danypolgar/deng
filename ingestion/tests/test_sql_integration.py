@@ -66,13 +66,17 @@ def settings():
         admin_conn.close()
 
 
-def market(mid, *, tags=("politics",), volume=20_000, start=START, close=CLOSE,
+_SAME_AS_CLOSE = object()
+
+
+def market(mid, *, tags=("politics",), volume=20_000, start=START, close=CLOSE, end=_SAME_AS_CLOSE,
            outcomes='["Yes", "No"]', prices='["1", "0"]', status="resolved"):
+    end = close if end is _SAME_AS_CLOSE else end
     return {
         "id": mid,
         "question": f"Fixture market {mid}?",
         "startDate": start.isoformat(),
-        "endDate": close.isoformat(),
+        "endDate": end.isoformat() if end else None,
         "closedTime": close.strftime("%Y-%m-%d %H:%M:%S+00"),
         "outcomes": outcomes,
         "outcomePrices": prices,
@@ -199,11 +203,12 @@ def test_squared_error(conn):
 
 
 def test_transform_is_idempotent(conn, settings):
-    before = q(conn, "select * from marts.fct_market_snapshot order by 1, 2")
+    cols = ("market_id, horizon_days, decision_time, horizon_ts, price_ts, implied_prob, prob_bucket, "
+            "outcome, squared_error")   # not built_at: it changes on every run
+    before = q(conn, f"select {cols} from marts.fct_market_snapshot order by 1, 2")
     db.run_sql_files(conn, settings.sql_dir, db.TRANSFORM_FILES)
-    after = q(conn, "select * from marts.fct_market_snapshot order by 1, 2")
-    strip = lambda rows: [r[:-1] for r in rows]   # built_at changes
-    assert strip(before) == strip(after)
+    after = q(conn, f"select {cols} from marts.fct_market_snapshot order by 1, 2")
+    assert before == after
 
 
 # --- summary and DQ -------------------------------------------------------------------
@@ -279,6 +284,63 @@ def test_empty_refetch_keeps_the_good_history(conn, settings):
         conn.execute("delete from raw.price_history where market_id = %s", (mid,))
         conn.execute("delete from raw.markets where market_id = %s", (mid,))
         db.run_sql_files(conn, settings.sql_dir, db.TRANSFORM_FILES)
+
+
+# --- decision_time: scheduled end or close, whichever comes first --------------------
+
+def _with_markets(conn, settings, markets, histories):
+    db.upsert_markets(conn, markets, "test")
+    for mid, payload in histories.items():
+        db.save_price_history(conn, mid, f"yes-{mid}", payload, "test")
+    db.run_sql_files(conn, settings.sql_dir, db.TRANSFORM_FILES)
+
+
+def _drop(conn, settings, *mids):
+    for mid in mids:
+        conn.execute("delete from raw.price_history where market_id = %s", (mid,))
+        conn.execute("delete from raw.markets where market_id = %s", (mid,))
+    db.run_sql_files(conn, settings.sql_dir, db.TRANSFORM_FILES)
+
+
+def test_horizons_start_at_the_scheduled_end_when_the_market_closes_later(conn, settings):
+    # Like an election: the event ends 20 days before the market is closed. The 7-day horizon
+    # must be 7 days before the END (price 0.30), not 7 days before the close (0.99, outcome known).
+    end = CLOSE - timedelta(days=20)
+    mid = "ok_late_close"
+    _with_markets(conn, settings, [market(mid, end=end)], {mid: history(
+        (end - timedelta(days=7, hours=1), 0.30),
+        (CLOSE - timedelta(days=7, hours=1), 0.99),
+    )})
+    try:
+        rows = q(conn, "select decision_time, horizon_ts, implied_prob from marts.fct_market_snapshot "
+                       "where market_id = %s and horizon_days = 7", mid)
+        assert [(d, ht, float(p)) for d, ht, p in rows] == [(end, end - timedelta(days=7), 0.30)]
+    finally:
+        _drop(conn, settings, mid)
+
+
+def test_days_open_are_counted_until_the_decision_time(conn, settings):
+    # Open 45 days until the close, but only 25 until the scheduled end: out of scope.
+    mid = "ex_short_before_end"
+    _with_markets(conn, settings, [market(mid, start=CLOSE - timedelta(days=45), end=CLOSE - timedelta(days=20))], {})
+    try:
+        assert q(conn, "select exclusion_reason from staging.stg_markets where market_id = %s", mid) == [
+            ("open_less_than_30_days",)
+        ]
+    finally:
+        _drop(conn, settings, mid)
+
+
+def test_missing_end_date_falls_back_to_the_close(conn, settings):
+    mid = "ok_no_end"
+    _with_markets(conn, settings, [market(mid, end=None)], {mid: history((h(7, -timedelta(hours=1)), 0.4))})
+    try:
+        assert q(conn, "select decision_time, in_scope from staging.stg_markets where market_id = %s", mid) == [
+            (CLOSE, True)
+        ]
+        assert q(conn, "select count(*) from marts.fct_market_snapshot where market_id = %s", mid) == [(1,)]
+    finally:
+        _drop(conn, settings, mid)
 
 
 def test_market_without_history_is_fetched(conn):

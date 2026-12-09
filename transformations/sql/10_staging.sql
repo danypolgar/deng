@@ -84,7 +84,9 @@ enriched as (
              order by tc.priority
              limit 1
         ), 'other')                                                  as category,
-        extract(epoch from p.closed_time - p.start_time) / 86400.0   as days_open
+        -- open before decision_time (see the final select)
+        extract(epoch from least(p.closed_time, coalesce(p.end_time, p.closed_time)) - p.start_time)
+            / 86400.0                                                as days_open
     from parsed p
 ),
 scoped as (
@@ -108,7 +110,13 @@ select
 from enriched e
 cross join staging.scope_settings cfg
 )
-select s.*, s.exclusion_reason is null as in_scope
+-- decision_time: reference time of the horizons - the scheduled end (endDate) or the close,
+-- whichever comes first. closedTime is often weeks after the event (e.g. elections that close
+-- after certification), when the outcome is already known. Never later than the close, so it
+-- cannot add look-ahead; no endDate -> the close. Last column: CREATE OR REPLACE VIEW can only
+-- append columns.
+select s.*, s.exclusion_reason is null as in_scope,
+       least(s.closed_time, coalesce(s.end_time, s.closed_time)) as decision_time
 from scoped s;
 
 

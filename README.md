@@ -20,12 +20,12 @@ In a perfectly calibrated market, events priced at x% happen x% of the time. Dev
 
 - **favourite-longshot bias:** unlikely outcomes are overpriced
 - **category effects:** politics vs. crypto vs. economics
-- **horizon effects:** 30 days vs. 1 day before close
+- **horizon effects:** 30 days vs. 1 day before the market's end
 
 **End user:** An analyst or researcher studying prediction-market efficiency and bias.
 
 **Data product:**
-1. **`fct_market_snapshot`**: one row per resolved market per horizon (30, 7 and 1 days before close). It holds the implied probability at that point and the actual outcome. This is the core table for calibration analysis and optional ML modelling (predicting resolution).
+1. **`fct_market_snapshot`**: one row per resolved market per horizon (30, 7 and 1 days before its `decision_time`: the scheduled end or the close, whichever comes first). It holds the implied probability at that point and the actual outcome. This is the core table for calibration analysis and optional ML modelling (predicting resolution).
 2. **`mart_calibration_summary`**: calibration by probability bucket × category × horizon (market count, mean implied probability, observed frequency, Brier score).
 3. Supporting dimension and fact tables (see [Data model](#7-data-model)).
 
@@ -83,7 +83,7 @@ CLOB `/prices-history`:
 | Nested JSON-encoded string fields | Parse explicitly in staging. Only the exact values `["Yes", "No"]` (outcomes) and `["1", "0"]` / `["0", "1"]` (prices) count as a binary, cleanly resolved market |
 | Ambiguous or disputed resolutions (e.g. 50/50 payouts, `umaResolutionStatus` ≠ `resolved`) | Keep only markets with a clean 0/1 outcome and flag the rest |
 | Missing or sparse price history (illiquid markets) | Minimum-volume filter. The snapshot uses the last known price strictly before the horizon, with a max staleness threshold of 3 days. |
-| `endDate` ≠ actual `closedTime` (early resolution) | Define horizons relative to `closedTime`, document the choice, and keep both |
+| `endDate` ≠ actual `closedTime` (early resolution, or a close weeks after the event) | Horizons relative to `decision_time` = the earlier of `endDate` and `closedTime` (first version: `closedTime`, corrected in the final review, see [Results](#results-backfill-of-2026-12-09)); both timestamps are kept |
 | Inconsistent categories/tags | Map tags to a small controlled category set (politics, crypto, economics); markets with none of these tags are excluded |
 | Multi-outcome events (neg-risk groups) | Treat each binary Yes/No market as its own row and keep `event_id` for grouping |
 | Price-history API quirks (e.g. explicit `startTs`/`endTs` windows can return empty results) | Use `interval=max` with daily fidelity and filter the time range downstream |
@@ -97,9 +97,9 @@ CLOB `/prices-history`:
 
 - **Markets:** closed, binary (Yes/No) markets
 - **Time window:** markets closed in the **last 30 days** (initial backfill, configurable via `LOOKBACK_DAYS`), then **daily** incremental loads. Reduced from 12 months in v0.1 so that a reviewer can reproduce the backfill in a few minutes.
-- **Filters:** above a minimum volume (initially **$10k**, tunable) and open for **≥ 30 days** (so every horizon exists)
+- **Filters:** above a minimum volume (initially **$10k**, tunable) and open for **≥ 30 days before its `decision_time`** (so every horizon can exist)
 - **Categories:** only **politics, crypto, economics**, assigned from the market's tags (`staging.tag_category`). Markets with none of these tags (e.g. AI/tech, culture, weather) are excluded as `out_of_scope_category`. **Sports are excluded** explicitly (very high count, short-lived markets).
-- **Horizons:** 30, 7 and 1 days before close
+- **Horizons:** 30, 7 and 1 days before `decision_time` = the scheduled end (`endDate`) or the close (`closedTime`), whichever comes first. The close alone is often weeks after the event.
 
 ---
 
@@ -189,7 +189,7 @@ Every Kestra task starts a container from the same image, `deng-pipeline:latest`
 
 1. **`staging.stg_markets` (view)**: parses the JSON-encoded string fields (`outcomes`, `outcomePrices`, `clobTokenIds`), types the timestamps, derives `outcome` (1 = Yes, 0 = No, null = not a clean resolution), maps free-form tags to the controlled categories through `staging.tag_category` (priority crypto > economics > politics; no matching tag = `other`), and applies the scope rules from section 3. Each excluded market gets an `exclusion_reason` (`not_binary_yes_no`, `sports`, `out_of_scope_category`, `unclean_resolution`, `low_volume`, `open_less_than_30_days`, …).
 2. **`staging.stg_price_history` (view)**: one row per market × price point, from the CLOB JSON array.
-3. **`marts.fct_market_snapshot` (table)**: the core transformation for the use case. Calibration compares the **implied probability at a fixed time before close** with the **outcome**, but every market has its own irregular price series. The snapshot aligns all markets to the same three horizons (30 / 7 / 1 days before `closedTime`) and takes the **last price strictly before the horizon** (no look-ahead). Prices more than 3 days older than the horizon count as missing (illiquid market), and that market × horizon row is left out. The prob bucket (10% steps) and the squared error are precomputed for the summary.
+3. **`marts.fct_market_snapshot` (table)**: the core transformation for the use case. Calibration compares the **implied probability at a fixed time before the market's end** with the **outcome**, but every market has its own irregular price series. The snapshot aligns all markets to the same three horizons (30 / 7 / 1 days before `decision_time`, the earlier of the scheduled end and the close) and takes the **last price strictly before the horizon** (no look-ahead). `decision_time` matters: `closedTime` alone is often weeks after the event, when the price already shows the result. Prices more than 3 days older than the horizon count as missing (illiquid market), and that market × horizon row is left out. The prob bucket (10% steps) and the squared error are precomputed for the summary.
 4. **`marts.mart_calibration_summary` (view)**: market count, mean implied probability, observed frequency, calibration gap and Brier score per category × horizon × bucket, plus pooled `category = 'all'` rows. It directly answers the analyst questions in section 1.
 5. **Data-quality gate (write-audit-publish)**: `transform` rebuilds the marts and runs the checks in `marts.dq_results` in **one transaction**. It commits only if every `error` check has 0 failing rows. If one fails, the transaction is rolled back: the analyst keeps the last good marts, `raw.ingestion_log` gets a `failed` transform row with the failing checks, and the execution stops. `dq_check` then reports all checks (`PASS` / `WARN`) on the published marts.
 
@@ -264,8 +264,9 @@ The API responses go from the task container straight to GCS, with no local file
 | Raw layer in BigQuery | – | **External tables** over the lake (hive-partitioned by `ingest_date`) | The lake stays the only copy of the raw data, so no load job can get out of sync with it. At ~80 MB, a full scan costs nothing. At a larger scale we would load the data into native partitioned raw tables (see [Known limitations](#12-known-limitations)). |
 | Transformation tool | v0.1 plan: dbt | **Plain BigQuery SQL** ([`transformations/sql/bigquery/`](transformations/sql/bigquery/)) run by the same CLI | The same rules as the PostgreSQL SQL, file by file, and the same publish-only-if-checks-pass behaviour. dbt would add a second tool and project layout without a feature we need at this size (we already have tests, checks and a run log). |
 | Publishing | one PostgreSQL transaction | **Write-audit-publish**: candidate tables, then checks, then one BigQuery transaction (`DELETE` + `INSERT` for all three tables) | BigQuery DDL cannot run inside a transaction, so the rebuild happens beforehand in candidate tables. Analysts never see a half-published or failing state, and the three tables always come from the same build. |
-| Incremental marts | v0.2 note: "BigQuery will use `MERGE`" | **Full rebuild** on every run (~30 s) | 1,039 markets and 3,057 snapshot rows. `MERGE` would add complexity and gain nothing. A full rebuild also applies a rule change (e.g. a new tag mapping) to all history at once. |
+| Incremental marts | v0.2 note: "BigQuery will use `MERGE`" | **Full rebuild** on every run (~30 s) | 939 markets and 2,799 snapshot rows. `MERGE` would add complexity and gain nothing. A full rebuild also applies a rule change (e.g. a new tag mapping) to all history at once. |
 | Data model | `fct_market_snapshot` + summary | + **`dim_market`** (dimension) and **`fct_price_daily`** (fact). `dim_event` from v0.1 **dropped** | `event_id` and `event_title` are attributes of the market, and no analysis groups by event attributes. A separate event dimension would hold two columns. |
+| Horizon reference | `closedTime` | **`decision_time`** = the earlier of the scheduled end (`endDate`) and `closedTime`; the 30-day rule counts the days open until then | `closedTime` is often weeks after the event (elections close after certification): half of the 1-day snapshots showed the result already, and calibration looked far better than it is (see [Results](#results-backfill-of-2026-12-09)). Found in the final review. |
 | Security | DB passwords in `.env` | GCP access through a **service account with least privilege** (objects in one bucket, data editor on three datasets, job user). **No key file:** operators impersonate it with short-lived tokens. | A leaked file gives no long-lived access, and no secret is committed or put into the image. |
 | Data quality | 10 checks on the snapshot (correctness, completeness) | **17 checks**: also `dim_market` and `fct_price_daily`, plus a **volume** check (blocks publishing) and a **freshness** check (warning) | The correctness checks could not notice that data stopped arriving or that half of it disappeared. |
 | Schedule | local flow, daily | the **GCP flow** is scheduled daily at 02:00 UTC. The local flow runs only manually (schedule `disabled`). | Only one production schedule calls the API. |
@@ -294,8 +295,8 @@ The final model is in BigQuery. It is a **star schema**: two fact tables share t
 | `staging.stg_markets` | staging · view | one market (latest record) | Parsed, typed, categorised, scope decision with `exclusion_reason` |
 | `staging.stg_price_fetches` | staging · view | one market (latest fetch) | `fetch_attempts`, `point_count`: drives the retry of empty histories |
 | `staging.stg_price_history` | staging · view | one market × price point | Typed price series |
-| **`marts.dim_market`** | mart · **dimension** | one in-scope binary market | Question, event, category, tags, dates, volume, resolved **outcome** (0/1) |
-| **`marts.fct_market_snapshot`** | mart · **fact** | one in-scope market × one horizon (30/7/1 days before close) | Measures: `implied_prob`, `squared_error`, `staleness_hours`, `prob_bucket`. **The core table for calibration and the ML training set** (features at the horizon → `outcome` label). |
+| **`marts.dim_market`** | mart · **dimension** | one in-scope binary market | Question, event, category, tags, dates (`start_time`, `end_time`, `closed_time`, **`decision_time`** = the earlier of end and close), volume, resolved **outcome** (0/1) |
+| **`marts.fct_market_snapshot`** | mart · **fact** | one in-scope market × one horizon (30/7/1 days before `decision_time`) | Measures: `implied_prob`, `squared_error`, `staleness_hours`, `prob_bucket`. **The core table for calibration and the ML training set** (features at the horizon → `outcome` label). |
 | **`marts.fct_price_daily`** | mart · **fact** | one in-scope market × one day | Daily Yes price and `days_to_close`, for price trajectories and ML features beyond the three fixed horizons. The price of a day is CLOB's daily point at **00:00 UTC**, i.e. the price at the start of that day (checked against minute prices: 233 of 233 days with a price move) |
 | `marts.mart_calibration_summary` | mart · view | one category × horizon × 10% probability bucket (+ `category = 'all'`) | Market count, mean implied probability, observed frequency, calibration gap, Brier score. Directly answers the analyst questions in [section 1](#1-problem-and-use-case). |
 | `marts.dq_results` | mart · view | one data-quality check | Failing-row count and severity on the published tables |
@@ -304,7 +305,7 @@ Key: `market_id` links each fact to `dim_market` (checked by `snapshot_market_in
 
 **How an analyst uses it:**
 ```sql
--- Calibration of high-volume politics markets 7 days before close, by bucket.
+-- Calibration of high-volume politics markets 7 days before their end, by bucket.
 select f.prob_bucket, count(*) n, avg(f.implied_prob) priced, avg(f.outcome) happened
   from marts.fct_market_snapshot f join marts.dim_market d using (market_id)
  where f.category = 'politics' and f.horizon_days = 7 and d.volume_usd > 100000
@@ -321,48 +322,50 @@ select f.prob_bucket, count(*) n, avg(f.implied_prob) priced, avg(f.outcome) hap
 | `raw.ingestion_log` | `TIMESTAMP_TRUNC(started_at, MONTH)` | – | The watermark and the run history read recent rows |
 | `raw.*` external | hive partitions `ingest_date` in the lake | – | Lets a query restrict the read to certain load days |
 
-**Monthly, not daily** partitions: one day holds only ~30–100 in-scope markets (snapshot) or a few thousand prices, so daily partitions would be tiny and close to BigQuery's partition limit after a few years of backfill. Monthly partitions still prune by period. Honest note: at the current size (3,057 snapshot rows, 108,058 daily prices) pruning saves almost nothing. The layout is chosen for a 12-month-plus backfill, which `LOOKBACK_DAYS` allows. The resulting partitions can be checked with query 8 in [10.11](#1011-run-the-production-pipeline-on-google-cloud).
+**Monthly, not daily** partitions: one day holds only ~30–100 in-scope markets (snapshot) or a few thousand prices, so daily partitions would be tiny and close to BigQuery's partition limit after a few years of backfill. Monthly partitions still prune by period. Honest note: at the current size (2,799 snapshot rows, 104,016 daily prices) pruning saves almost nothing. The layout is chosen for a 12-month-plus backfill, which `LOOKBACK_DAYS` allows. The resulting partitions can be checked with query 8 in [10.11](#1011-run-the-production-pipeline-on-google-cloud).
 
-The local PostgreSQL path ([`transformations/sql/`](transformations/sql/)) builds the same `raw` → `staging` → `fct_market_snapshot` → `mart_calibration_summary` chain. It does not build `dim_market` and `fct_price_daily`: those exist only in production. For the same window, both paths give the same snapshot rows (checked on 2026-12-09: 36 of 36 rows identical).
+The local PostgreSQL path ([`transformations/sql/`](transformations/sql/)) builds the same `raw` → `staging` → `fct_market_snapshot` → `mart_calibration_summary` chain. It does not build `dim_market` and `fct_price_daily`: those exist only in production. For the same markets, both paths give the same snapshot rows (checked again after the `decision_time` change on 2026-12-10: all 36 rows of the 12 markets in both databases identical, including `horizon_ts`).
 
 
 ### Results (backfill of 2026-12-09)
 
-What the data product answers today: 1,039 in-scope markets that closed between 2026-11-09 and 2026-12-09, 3,057 snapshots. **Calibration error** below is the market-weighted mean |calibration gap| over the 10 probability buckets (lower = better calibrated). It is computed from `marts.mart_calibration_summary` with the query below the tables. The Brier score mixes calibration with how uncertain the markets are, so it is shown only as a second measure.
+What the data product answers today: 939 in-scope markets that closed between 2026-11-09 and 2026-12-09, 2,799 snapshots. **Calibration error** below is the market-weighted mean |calibration gap| over the 10 probability buckets (lower = better calibrated). It is computed from `marts.mart_calibration_summary` with the query below the tables. The Brier score mixes calibration with how decisive the prices are, so it is shown only as a second measure.
 
-**Does calibration improve as close approaches? Yes, clearly.**
+> **Correction during the final review.** The horizons are measured from `decision_time` = the scheduled end (`endDate`) or the close, whichever comes first. A first version measured them from `closedTime`. On Polymarket that is often weeks after the event: 420 of 720 politics markets closed more than 7 days after their end (e.g. elections that close after certification). 43 % of the 7-day and 50 % of the 1-day snapshots were then taken *after* the event, when the price already showed the result. That made calibration look much better than it is (1-day calibration error 0.033 instead of 0.075, politics 0.024 instead of 0.080). Now no snapshot lies after the scheduled end.
+
+**Does calibration improve as the end approaches? Barely.**
 
 | Horizon | Snapshots | Calibration error | Brier score |
 |---|---|---|---|
-| 30 days | 979 | 0.075 | 0.177 |
-| 7 days | 1,039 | 0.042 | 0.072 |
-| 1 day | 1,039 | 0.033 | 0.047 |
+| 30 days | 921 | 0.085 | 0.193 |
+| 7 days | 939 | 0.085 | 0.155 |
+| 1 day | 939 | 0.075 | 0.135 |
 
-(30 days has fewer rows: 60 markets have no price within 3 days before the horizon. 57 of them were open only just over 30 days, so their first daily price comes after the 30-day horizon; 3 had no trade for more than 3 days.)
+The Brier score falls because prices become more decisive (closer to 0 or 1), but the gap between price and frequency hardly shrinks. (30 days has 18 fewer rows: 14 markets have no price before their 30-day horizon, 4 had no trade for more than 3 days before it.)
 
-**Are politics markets better calibrated than crypto markets? Yes, at every horizon.**
+**Are politics markets better calibrated than crypto markets? Yes, but economics markets are the best.**
 
 | Category | Markets | Calibration error 30 d / 7 d / 1 d |
 |---|---|---|
-| politics | 720 | 0.059 / 0.030 / 0.024 |
-| economics | 216 | 0.091 / 0.051 / 0.042 |
-| crypto | 103 | 0.563 / 0.213 / 0.158 |
+| economics | 194 | 0.101 / 0.045 / 0.040 |
+| politics | 688 | 0.077 / 0.072 / 0.080 |
+| crypto | 57 | 0.563 / 0.408 / 0.294 |
 
-Crypto is far worse, but it is also the smallest group, and its markets are not independent: the 57 crypto snapshots at 30 days come from only 26 events, mostly threshold ladders such as "What price will Bitcoin hit in 2026?" (6 markets, all Yes) or "Extended FDV above ___ one day after launch?" (7 markets). One price move resolves a whole ladder at once. 70 % of these snapshots resolved Yes against a mean price of 29 %.
+Economics markets improve clearly towards the end; politics markets do not improve at all. Crypto is far worse, but it is also the smallest group, and its markets are not independent: the 57 crypto markets come from only 26 events, mostly threshold ladders such as "What price will Bitcoin hit in 2026?" (6 markets, all Yes) or "Extended FDV above ___ one day after launch?" (7 markets). One price move resolves a whole ladder at once. 70 % of them resolved Yes against a mean 30-day price of 29 %. The monthly crypto markets ("Will XRP reach $3.00 in November?", 46 markets) are not in scope: they run exactly 30.0 days to their end, a few minutes short of the 30-day rule.
 
-**Are low-probability outcomes overpriced (favourite-longshot bias)? No, not in this month.**
+**Are low-probability outcomes overpriced (favourite-longshot bias)? No: they are underpriced.**
 
 | Horizon | Priced < 10 %: markets · mean price → happened | Priced ≥ 90 %: markets · mean price → happened |
 |---|---|---|
-| 30 days | 314 · 2.9 % → 7.0 % | 43 · 94.3 % → 90.7 % |
-| 7 days | 576 · 1.9 % → 2.6 % | 159 · 96.6 % → 99.4 % |
-| 1 day | 614 · 1.2 % → 1.1 % | 207 · 97.4 % → 99.5 % |
+| 30 days | 274 · 3.3 % → 12.0 % | 30 · 93.6 % → 86.7 % |
+| 7 days | 362 · 2.3 % → 5.8 % | 60 · 95.1 % → 96.7 % |
+| 1 day | 395 · 2.0 % → 4.8 % | 85 · 96.5 % → 96.5 % |
 
-Longshots 30 days out happened *more* often than priced (22 events where the prices implied ~9), the opposite of the classic bias. From 7 days on, both ends are close to calibrated. The largest gaps are in the middle at 7 days: the 0.5 bucket priced 55 % and happened 85 % (33 markets). Overall, Yes outcomes were slightly underpriced (mean price 0.29–0.30, Yes rate 0.33–0.34).
+Longshots happened two to four times as often as priced (30 days: 33 events where the prices implied ~9), the opposite of the classic bias. The same holds in the middle: 7 days before the end, the buckets 0.1 to 0.5 (422 markets) happened 11–15 percentage points more often than priced. Overall, Yes outcomes were underpriced (Yes rate 0.35, mean price 0.28–0.29).
 
-**Is calibration better for high-volume markets? Not in this data.** Split at the median volume (USD 23,434), high-volume markets have a *higher* Brier score at every horizon (7 days: 0.086 vs. 0.059). Part of this is that high-volume markets are more often genuinely uncertain, but even among markets priced 0.2–0.8 at 7 days, high volume is worse (0.27 vs. 0.20, ~100 markets each). We found no evidence that more trading money means better calibration.
+**Is calibration better for high-volume markets? No clear evidence.** Split at the median volume (USD 22,703), high-volume markets have a lower Brier score at 7 and 1 days (0.144 vs. 0.166 and 0.117 vs. 0.152) but a higher one at 30 days (0.200 vs. 0.187). Among markets priced 0.2–0.8 at 7 days, where the outcome is genuinely open, high volume is slightly *worse* (0.259 vs. 0.239, 160 and 203 markets). High-volume prices get more decisive towards the end; they are not better calibrated where it matters.
 
-**How far these results go.** One month, one platform, ~1,000 markets. A bucket with 30–50 markets has a standard error of ±7–9 percentage points on its observed frequency, so single-bucket gaps below ~15 points are not significant. Markets of the same event are correlated. The numbers change with every daily run. The pipeline answers the questions; a longer `LOOKBACK_DAYS` backfill is what would make the answers robust.
+**How far these results go.** One month, one platform, 939 markets. A bucket with 30–50 markets has a standard error of ±7–9 percentage points on its observed frequency, so single-bucket gaps below ~15 points are not significant. Markets of the same event are correlated. `endDate` is the *scheduled* end: for some markets the result is known a little later (e.g. a vote count), so a 1-day snapshot can still be slightly informed. The numbers change with every daily run. The pipeline answers the questions; a longer `LOOKBACK_DAYS` backfill is what would make the answers robust.
 
 ```sql
 -- Calibration error per category and horizon (category = 'all' for the pooled rows).
@@ -489,7 +492,7 @@ Do one of these steps:
 - In the Kestra execution, click **Restart**. Kestra runs the failed task again.
 - Wait for the next scheduled run. It starts from the last successful watermark and gets the missing price histories.
 
-> **Note:** A manual window (9.4) does not move the watermark. If the 30-day backfill failed, the next execution with empty inputs does the full backfill again.
+> **Note:** A manual window ([10.4](#104-rerun-or-backfill-a-time-window)) does not move the watermark. If the 30-day backfill failed, the next execution with empty inputs does the full backfill again.
 
 ### 10.6 Run the steps without Kestra (optional)
 
@@ -522,7 +525,7 @@ select (select count(*) from raw.markets) as markets, (select count(*) from raw.
 -- 3. Scope decisions. Expect in_scope (exclusion_reason null) ~1,000; the rest excluded with a reason.
 select coalesce(exclusion_reason, '(in scope)') as reason, count(*) from staging.stg_markets group by 1 order by 2 desc;
 
--- 4. Core table: rows per category (politics, economics, crypto) and horizon (~2,700–3,100 rows in total).
+-- 4. Core table: rows per category (politics, economics, crypto) and horizon (~2,500–3,000 rows in total).
 select category, horizon_days, count(*) from marts.fct_market_snapshot group by 1, 2 order by 1, 2;
 
 -- 5. Grain / idempotency: both numbers must be equal, before and after a rerun.
@@ -531,7 +534,7 @@ select count(*) as rows, count(distinct (market_id, horizon_days)) as distinct_k
 -- 6. Data-quality checks: every 'error' check must have failing_rows = 0.
 select * from marts.dq_results order by severity, check_name;
 
--- 7. The analyst's view: calibration 7 days before close, all categories.
+-- 7. The analyst's view: calibration 7 days before the end, all categories.
 select prob_bucket, market_count, mean_implied_prob, observed_frequency, calibration_gap, brier_score
   from marts.mart_calibration_summary
  where category = 'all' and horizon_days = 7 order by prob_bucket;
@@ -544,11 +547,11 @@ The numbers change with the day of the backfill.
    ```bash
    docker compose run --rm test
    ```
-   **Result:** `40 passed`. 22 are unit tests (5 of them check the GCP backend offline: same tag map as PostgreSQL, every placeholder filled in, every curated table has a build view and a published table, lake writes never overwrite). 18 are SQL integration tests: they make a temporary database, load fixture markets with known correct results, run the real SQL files and delete the database after the test.
+   **Result:** `43 passed`. 22 are unit tests (5 of them check the GCP backend offline: same tag map as PostgreSQL, every placeholder filled in, every curated table has a build view and a published table, lake writes never overwrite). 21 are SQL integration tests: they make a temporary database, load fixture markets with known correct results, run the real SQL files and delete the database after the test.
 
 > **Note:** The `test` service uses the `test` stage of the Dockerfile (runtime image + pytest + tests). `docker compose up` does not start it.
 
-> **Note:** The SQL integration tests check the scope rules, the no-look-ahead rule, the 3-day staleness limit, the buckets, the DQ checks, that a failing DQ check does not change the published marts, that a row-count drop of more than 20 % is not published, the freshness warning, that an empty refetch keeps a good price history, idempotency, the retry of empty histories and the watermark. If you change one of these rules, a test fails. GitHub Actions runs all tests on each push (see the CI badge at the top).
+> **Note:** The SQL integration tests check the scope rules, the no-look-ahead rule, the 3-day staleness limit, the buckets, the DQ checks, that a failing DQ check does not change the published marts, that a row-count drop of more than 20 % is not published, the freshness warning, that an empty refetch keeps a good price history, that horizons start at the scheduled end when a market closes later (and a missing `endDate` falls back to the close), idempotency, the retry of empty histories and the watermark. If you change one of these rules, a test fails. GitHub Actions runs all tests on each push (see the CI badge at the top).
 
 > **Note:** You can also run the tests locally with Python 3.12:
 > `pip install -r ingestion/requirements-dev.txt && cd ingestion && python -m pytest`
@@ -653,7 +656,7 @@ select (select count(*) from raw.markets) raw_rows, (select count(distinct marke
 -- 3. Scope decisions (in scope ~1,000, the rest excluded with a reason).
 select coalesce(exclusion_reason, '(in scope)') reason, count(*) n from staging.stg_markets group by 1 order by 2 desc;
 
--- 4. Core fact table per category and horizon (~3,000 rows in total).
+-- 4. Core fact table per category and horizon (~2,800 rows in total).
 select category, horizon_days, count(*) n from marts.fct_market_snapshot group by 1, 2 order by 1, 2;
 
 -- 5. Grain / idempotency: both numbers equal, before and after a rerun (step 13).
@@ -663,7 +666,7 @@ select count(*) as row_count, count(distinct format('%s|%d', market_id, horizon_
 -- 6. Data-quality checks on the published tables: every 'error' check has failing_rows = 0.
 select * from marts.dq_results order by severity, check_name;
 
--- 7. The analyst's view: calibration 7 days before close, all categories.
+-- 7. The analyst's view: calibration 7 days before the end, all categories.
 select prob_bucket, market_count, mean_implied_prob, observed_frequency, calibration_gap, brier_score
   from marts.mart_calibration_summary where category = 'all' and horizon_days = 7 order by prob_bucket;
 
@@ -672,7 +675,7 @@ select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTIT
  where table_name like 'fct%' order by 1, 2;
 ```
 
-*Reference values, 2026-12-09:* query 2 gives 8,727 markets, 1,039 in scope, 1,039 `dim_market` rows. Query 5 gives 3,057 = 3,057. Query 6 shows 13 `error` and 4 `warn` checks, all with 0 failing rows. If the newest market is older than 48 h (no run for 2 days), `freshness_newest_market_older_than_48h` shows its age in hours: run the flow once.
+*Reference values, 2026-12-09:* query 2 gives 8,727 markets, 939 in scope, 939 `dim_market` rows. Query 5 gives 2,799 = 2,799. Query 6 shows 13 `error` and 4 `warn` checks, all with 0 failing rows. If the newest market is older than 48 h (no run for 2 days), `freshness_newest_market_older_than_48h` shows its age in hours: run the flow once.
 
 12. Optional: run the steps without Kestra, with the same image:
     ```bash
@@ -764,8 +767,8 @@ select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTIT
   - Set `DOH_URL=` (empty) in `.env` to turn it off.
 - **Single platform:** markets are one platform's view (Polymarket only). Results may not generalise to other prediction markets.
 - **Daily prices:** calibration is measured on daily prices (`fidelity=1440`), not intraday prices. A daily point is the price at 00:00 UTC, so a snapshot's price is up to ~24 h older than its horizon (column `staleness_hours`). No look-ahead: the point does not contain the trading of the day it is stamped with.
-- **30-day horizon misses short markets:** a market open only just over 30 days has no daily price before its 30-day horizon (57 of 1,039 markets). The 30-day results are therefore slightly tilted towards longer-running markets.
-- **Close vs. resolution:** horizons are measured from `closedTime`. Many markets are effectively decided before they close (prices already near 0 or 1), so the 1-day horizon looks very well calibrated; the 7- and 30-day horizons are more informative.
+- **The 30-day rule at its edge:** a market must be open at least 30 days before its `decision_time`. Monthly markets that run exactly 30.0 days (e.g. 46 crypto "… in November?" markets) miss it by minutes and are out of scope, also for the 7- and 1-day horizons. A market just over the limit usually has no daily price before its 30-day horizon (14 of 939), so the 30-day results lean slightly towards longer-running markets.
+- **Scheduled end vs. actual event:** horizons are measured from `decision_time`, the earlier of `endDate` and `closedTime`. `endDate` is the *scheduled* end; when the result becomes known a little later (e.g. a vote count) or earlier without an early close, a 1-day snapshot can still be partly informed or less informed than intended. Markets that close early because the event happened (e.g. "… by December 31?") are measured from their close, as they should be.
 - **Small sample:** 30 days give ~1,000 markets (crypto only ~60). Several category × horizon × bucket cells have fewer than 30 markets and should not be over-interpreted. A longer `LOOKBACK_DAYS` gives more data at the cost of a longer backfill.
 - **Narrow topic scope:** sports and every market outside politics, crypto and economics are excluded (~16% of the otherwise in-scope markets, mostly AI/tech). The category comes from a hand-maintained tag list, so a relevant market with an unmapped tag is excluded too; check `staging.stg_markets where exclusion_reason = 'out_of_scope_category'`.
 - **Gamma query timeout:** Gamma stops each query after ~2 s and answers HTTP 500. Paging newest-first by `closedTime`, it cannot get further back than ~38,000 closed markets (all volumes), which since late October 2026 is a bit less than 30 days. `gamma.py` then reads the rest of the window in 7-day `endDate` slices (from 1 year before to 2 years after the gap) and keeps the markets whose `closedTime` falls in it. A slice that also times out is read in `endDate` order. The `WARNING Gamma closedTime paging stopped at …` line in the `ingest_markets` log means this fallback ran. It is normal for a long backfill, but not certain: on 2026-12-09 a 30-day backfill reached the window start without it, with the deepest pages at 1.9 s, just under the limit. The same warning appears if the listing ends early without an error (see *Incomplete answers* in [Ingestion design](#ingestion-design)). Markets without an `endDate` (~0.4%) cannot be found by the fallback, so they are missing from the oldest part of the backfill.
@@ -783,7 +786,7 @@ select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTIT
 - **Terraform state is local:** `terraform.tfstate` is on the computer that ran `apply` (git-ignored). The other team member cannot change the infrastructure. A team setup keeps it in a GCS backend bucket, which has to be created before Terraform can use it.
 - **No alerting:** a failed run is visible only in the Kestra UI and in `raw.ingestion_log`. Nobody is notified, and the freshness warning only appears when the next run happens.
 - **No spending limit on the project:** the 10 GiB per-query cap limits a single query, not the monthly total. A billing budget alert needs the billing account and is not part of the Terraform code.
-- **Two SQL dialects:** the PostgreSQL and BigQuery SQL implement the same rules twice. A unit test keeps the tag map the same in both, and a comparison on 2026-12-09 gave identical snapshot rows (36 of 36) for the same window, but a rule change must be made in both files. Prices are `numeric` in PostgreSQL and `FLOAT64` in BigQuery.
+- **Two SQL dialects:** the PostgreSQL and BigQuery SQL implement the same rules twice. A unit test keeps the tag map the same in both, and a comparison on 2026-12-10 gave identical snapshot rows (36 of 36, including the `decision_time` horizons) for the markets in both databases, but a rule change must be made in both files. Prices are `numeric` in PostgreSQL and `FLOAT64` in BigQuery.
 - **Local security setup (development stack):** Kestra runs as root to use the Docker socket, which gives it control over the host's Docker. Database passwords reach the task containers as Kestra environment variables, and the Kestra login is a basic-auth user from `.env`. This is acceptable for a local development setup, not for production (see [Docker setup](#docker-setup) for what we hardened).
 - **Kestra 2.0 syntax:** flow-level `pluginDefaults` and YAML anchors are not supported, so the shared task settings are repeated in each of the four tasks of each flow.
 

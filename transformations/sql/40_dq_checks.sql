@@ -8,19 +8,19 @@ select 'snapshot_grain_unique' as check_name, 'error' as severity,
   from marts.fct_market_snapshot
 union all
 select 'snapshot_implied_prob_in_0_1', 'error', count(*)
-  from marts.fct_market_snapshot where implied_prob not between 0 and 1
+  from marts.fct_market_snapshot where implied_prob is null or implied_prob not between 0 and 1
 union all
 select 'snapshot_outcome_is_0_or_1', 'error', count(*)
   from marts.fct_market_snapshot where outcome not in (0, 1)
 union all
 select 'snapshot_no_lookahead', 'error', count(*)
-  from marts.fct_market_snapshot where price_ts >= horizon_ts
+  from marts.fct_market_snapshot where price_ts >= horizon_ts or horizon_ts >= closed_time
 union all
 select 'snapshot_horizon_in_allowed_set', 'error', count(*)
   from marts.fct_market_snapshot where horizon_days not in (30, 7, 1)
 union all
 select 'stg_price_in_0_1', 'error', count(*)
-  from staging.stg_price_history where price not between 0 and 1
+  from staging.stg_price_history where price is null or price not between 0 and 1
 union all
 -- stg_markets cross-joins the single settings row; without it every market silently disappears.
 select 'scope_settings_single_row', 'error', abs(count(*) - 1)

@@ -17,6 +17,7 @@ SELECT
     end_time,
     closed_time,
     DATE(closed_time)    AS closed_date,
+    decision_time,       -- scheduled end or close, whichever comes first: reference of the horizons
     ROUND(days_open, 2)  AS days_open,
     volume_usd,
     neg_risk,
@@ -26,15 +27,16 @@ FROM `${project}.staging.stg_markets`
 WHERE in_scope;
 
 
--- Fact. Grain: one in-scope market x one horizon (30, 7 or 1 days before close).
+-- Fact. Grain: one in-scope market x one horizon (30, 7 or 1 days before decision_time =
+-- the scheduled end or the close, whichever comes first; see 10_staging.sql).
 -- implied_prob is the last Yes price strictly BEFORE the horizon (no look-ahead); prices more
 -- than 3 days older than the horizon count as missing and the row is left out.
 -- category and closed_date are copied from dim_market on purpose: they are the partition and
 -- cluster keys, so the analyst's usual filters prune data without a join.
 CREATE OR REPLACE VIEW `${project}.staging.build_fct_market_snapshot` AS
 WITH horizons AS (
-    SELECT m.market_id, m.category, m.closed_time, m.outcome, m.volume_usd, horizon_days,
-           TIMESTAMP_SUB(m.closed_time, INTERVAL horizon_days DAY) AS horizon_ts
+    SELECT m.market_id, m.category, m.closed_time, m.decision_time, m.outcome, m.volume_usd, horizon_days,
+           TIMESTAMP_SUB(m.decision_time, INTERVAL horizon_days DAY) AS horizon_ts
       FROM `${project}.staging.stg_markets` m
      CROSS JOIN UNNEST([30, 7, 1]) AS horizon_days
      WHERE m.in_scope
@@ -55,6 +57,7 @@ SELECT
     h.category,
     DATE(h.closed_time)                                                AS closed_date,
     h.closed_time,
+    h.decision_time,
     h.horizon_ts,
     lp.lp.price_ts                                                     AS price_ts,
     ROUND(TIMESTAMP_DIFF(h.horizon_ts, lp.lp.price_ts, SECOND) / 3600.0, 2) AS staleness_hours,

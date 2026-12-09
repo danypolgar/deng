@@ -1,7 +1,7 @@
 -- Published curated tables. Created empty from the build views the first time; the transform
 -- replaces their contents in one transaction after the data-quality checks pass (gcp.py).
 --
--- Partitioning and clustering follow the analyst's queries (README section 6):
+-- Partitioning and clustering follow the analyst's queries (README section 7):
 --  * filters on the close period  -> partition by month of closed_date / price_date
 --    (monthly, not daily: a day holds only ~30-100 markets, daily partitions would be tiny)
 --  * GROUP BY / filter on category and horizon -> cluster by category, horizon_days
@@ -15,7 +15,7 @@ AS SELECT * FROM `${project}.staging.build_dim_market` WHERE FALSE;
 CREATE TABLE IF NOT EXISTS `${project}.marts.fct_market_snapshot`
 PARTITION BY DATE_TRUNC(closed_date, MONTH)
 CLUSTER BY category, horizon_days
-OPTIONS (description = 'Fact. Grain: one in-scope market x horizon (30/7/1 days before close). Core table for calibration.')
+OPTIONS (description = 'Fact. Grain: one in-scope market x horizon (30/7/1 days before decision_time). Core table for calibration.')
 AS SELECT * FROM `${project}.staging.build_fct_market_snapshot` WHERE FALSE;
 
 CREATE TABLE IF NOT EXISTS `${project}.marts.fct_price_daily`
@@ -23,6 +23,13 @@ PARTITION BY DATE_TRUNC(price_date, MONTH)
 CLUSTER BY market_id
 OPTIONS (description = 'Fact. Grain: one in-scope market x day. Daily Yes price (implied probability).')
 AS SELECT * FROM `${project}.staging.build_fct_price_daily` WHERE FALSE;
+
+-- Columns added after the first release: tables created before get them here (publishing
+-- inserts by column name, so the column position does not matter).
+ALTER TABLE `${project}.marts.dim_market` ADD COLUMN IF NOT EXISTS decision_time TIMESTAMP;
+ALTER TABLE `${project}.marts.fct_market_snapshot` ADD COLUMN IF NOT EXISTS decision_time TIMESTAMP;
+ALTER TABLE `${project}.marts.fct_market_snapshot`
+  SET OPTIONS (description = 'Fact. Grain: one in-scope market x horizon (30/7/1 days before decision_time). Core table for calibration.');
 
 -- Calibration summary for the analyst. Grain: one category x horizon x 10% probability bucket,
 -- plus category = 'all' rows that pool every category. A view: it is tiny and always current.

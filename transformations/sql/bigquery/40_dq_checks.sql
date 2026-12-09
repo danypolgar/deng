@@ -7,11 +7,13 @@ SELECT 'snapshot_grain_unique' AS check_name, 'error' AS severity,
        COUNT(*) - COUNT(DISTINCT FORMAT('%s|%d', market_id, horizon_days)) AS failing_rows
   FROM ${fct}
 UNION ALL
-SELECT 'snapshot_implied_prob_in_0_1', 'error', COUNTIF(implied_prob NOT BETWEEN 0 AND 1) FROM ${fct}
+-- IS NULL too: COUNTIF(NULL NOT BETWEEN ...) would not count a missing value.
+SELECT 'snapshot_implied_prob_in_0_1', 'error', COUNTIF(implied_prob IS NULL OR implied_prob NOT BETWEEN 0 AND 1) FROM ${fct}
 UNION ALL
 SELECT 'snapshot_outcome_is_0_or_1', 'error', COUNTIF(outcome NOT IN (0, 1) OR outcome IS NULL) FROM ${fct}
 UNION ALL
-SELECT 'snapshot_no_lookahead', 'error', COUNTIF(price_ts >= horizon_ts) FROM ${fct}
+SELECT 'snapshot_no_lookahead', 'error', COUNTIF(price_ts IS NULL OR horizon_ts IS NULL OR price_ts >= horizon_ts
+                                                 OR horizon_ts >= closed_time) FROM ${fct}
 UNION ALL
 SELECT 'snapshot_horizon_in_allowed_set', 'error', COUNTIF(horizon_days NOT IN (30, 7, 1)) FROM ${fct}
 UNION ALL
@@ -25,9 +27,9 @@ UNION ALL
 SELECT 'price_daily_grain_unique', 'error',
        COUNT(*) - COUNT(DISTINCT FORMAT('%s|%t', market_id, price_date)) FROM ${price}
 UNION ALL
-SELECT 'price_daily_in_0_1', 'error', COUNTIF(implied_prob NOT BETWEEN 0 AND 1) FROM ${price}
+SELECT 'price_daily_in_0_1', 'error', COUNTIF(implied_prob IS NULL OR implied_prob NOT BETWEEN 0 AND 1) FROM ${price}
 UNION ALL
-SELECT 'stg_price_in_0_1', 'error', COUNTIF(price NOT BETWEEN 0 AND 1) FROM `${project}.staging.stg_price_history`
+SELECT 'stg_price_in_0_1', 'error', COUNTIF(price IS NULL OR price NOT BETWEEN 0 AND 1) FROM `${project}.staging.stg_price_history`
 UNION ALL
 -- stg_markets cross-joins the single settings row; without it every market silently disappears.
 SELECT 'scope_settings_single_row', 'error', ABS(COUNT(*) - 1) FROM `${project}.staging.scope_settings`
