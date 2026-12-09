@@ -90,6 +90,36 @@ services:
     security_opt: ["no-new-privileges:true"]
     networks: [deng-net]
 
+  # Production pipeline without Kestra (GCS + BigQuery), for manual runs and verification:
+  #   docker compose run --rm pipeline-gcp python -m polymarket_pipeline transform
+  pipeline-gcp:
+    profiles: [gcp]
+    image: deng-pipeline:latest
+    command: ["python", "-m", "polymarket_pipeline", "init-db"]
+    environment:
+      STORAGE_BACKEND: gcp
+      # Not `:?`: that would break `docker compose up` for the local stack. The pipeline itself
+      # stops with a clear message if these are empty.
+      GCP_PROJECT: ${GCP_PROJECT:-}
+      GOOGLE_CLOUD_PROJECT: ${GCP_PROJECT:-}
+      GCS_BUCKET: ${GCS_BUCKET:-}
+      BQ_LOCATION: ${BQ_LOCATION:-europe-west6}
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
+      DOH_URL: ${DOH_URL-https://1.1.1.1/dns-query}
+    volumes:
+      - type: bind
+        source: ${GCP_CREDENTIALS_FILE:-/nonexistent-set-GCP_CREDENTIALS_FILE-in-.env}
+        target: /secrets/gcp-credentials.json
+        read_only: true
+        bind:
+          create_host_path: false   # fail clearly instead of mounting an empty directory
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
+
   kestra-postgres:
     image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
     restart: unless-stopped
@@ -133,6 +163,12 @@ services:
       ENV_CLOB_WORKERS: ${CLOB_WORKERS:-4}
       ENV_REQUEST_INTERVAL_SECONDS: ${REQUEST_INTERVAL_SECONDS:-0.15}
       ENV_DOH_URL: ${DOH_URL-https://1.1.1.1/dns-query}
+      # Production flow (polymarket_pipeline_gcp). Empty until terraform has run; see README 9.11.
+      ENV_GCP_PROJECT: ${GCP_PROJECT:-}
+      ENV_GCS_BUCKET: ${GCS_BUCKET:-}
+      ENV_BQ_LOCATION: ${BQ_LOCATION:-europe-west6}
+      # Host path: the Docker task runner mounts it (read-only) into the task containers.
+      ENV_GCP_CREDENTIALS_FILE: ${GCP_CREDENTIALS_FILE:-/nonexistent-set-GCP_CREDENTIALS_FILE-in-.env}
       KESTRA_CONFIGURATION: |
         datasources:
           postgres:
@@ -157,6 +193,12 @@ services:
             tmp-dir:
               path: /tmp/kestra-wd/tmp
           url: http://localhost:8080/
+          plugins:
+            configurations:
+              # Lets the GCP flow mount the credentials file into its task containers.
+              - type: io.kestra.plugin.scripts.runner.docker.Docker
+                values:
+                  volume-enabled: true
     healthcheck:
       # Management port 8081 (not published): UP once the server and its DB are ready.
       test: ["CMD-SHELL", "curl -fsS http://localhost:8081/health | grep -q UP"]

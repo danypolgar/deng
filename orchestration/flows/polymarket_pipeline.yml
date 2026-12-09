@@ -1,12 +1,13 @@
 id: polymarket_pipeline
 namespace: deng.polymarket
 description: |
+  LOCAL / DEVELOPMENT flow (PostgreSQL). Production is polymarket_pipeline_gcp (GCS + BigQuery).
   Batch pipeline for Polymarket calibration research (DENG HS26, Team 04).
   ingest markets (Gamma) -> ingest price history (CLOB) -> transform (staging + marts, published only if the
   error-level data-quality checks pass) -> data-quality report.
 
-  Scheduled runs (daily at 02:00 UTC) leave the inputs empty and load incrementally from the
-  watermark; the very first run backfills the last 30 days.
+  Runs with empty inputs load incrementally from the watermark; the very first run backfills
+  the last 30 days. The daily schedule is disabled here (production schedule: polymarket_pipeline_gcp).
   For a rerun or backfill, execute the flow manually with window_start / window_end.
 
   Every task runs the same image (deng-pipeline:latest) with Kestra's Docker task runner.
@@ -41,6 +42,7 @@ tasks:
       pullPolicy: NEVER
       networkMode: deng-net
     env:
+      STORAGE_BACKEND: postgres
       PG_HOST: "{{ envs.pg_host }}"
       PG_PORT: "{{ envs.pg_port }}"
       PG_DATABASE: "{{ envs.pg_database }}"
@@ -70,6 +72,7 @@ tasks:
       pullPolicy: NEVER
       networkMode: deng-net
     env:
+      STORAGE_BACKEND: postgres
       PG_HOST: "{{ envs.pg_host }}"
       PG_PORT: "{{ envs.pg_port }}"
       PG_DATABASE: "{{ envs.pg_database }}"
@@ -97,6 +100,7 @@ tasks:
       pullPolicy: NEVER
       networkMode: deng-net
     env:
+      STORAGE_BACKEND: postgres
       PG_HOST: "{{ envs.pg_host }}"
       PG_PORT: "{{ envs.pg_port }}"
       PG_DATABASE: "{{ envs.pg_database }}"
@@ -116,6 +120,7 @@ tasks:
       pullPolicy: NEVER
       networkMode: deng-net
     env:
+      STORAGE_BACKEND: postgres
       PG_HOST: "{{ envs.pg_host }}"
       PG_PORT: "{{ envs.pg_port }}"
       PG_DATABASE: "{{ envs.pg_database }}"
@@ -131,5 +136,6 @@ triggers:
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "0 2 * * *"
     timezone: UTC
+    disabled: true   # production schedule is in polymarket_pipeline_gcp
 
     recoverMissedSchedules: NONE

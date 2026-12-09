@@ -1,0 +1,37 @@
+%% Architecture v1.0 (final): Polymarket Calibration Pipeline
+%% Production = GCP path (scheduled). Local PostgreSQL path = development/tests (dashed).
+%% GitHub renders this diagram inline in README section 5b.
+flowchart LR
+  subgraph SRC[Polymarket public APIs]
+    gamma[Gamma API<br/>/markets/keyset]
+    clob[CLOB API<br/>/prices-history]
+  end
+
+  subgraph DC[Docker Compose · deng-pipeline image]
+    subgraph K[Kestra flow polymarket_pipeline_gcp<br/>daily 02:00 UTC · retries · backfill inputs · concurrency 1]
+      t1[ingest_markets] --> t2[ingest_prices] --> t3[transform] --> t4[dq_check]
+    end
+    pg[(PostgreSQL<br/>local dev path<br/>flow polymarket_pipeline)]
+  end
+
+  subgraph GCP[Google Cloud · provisioned by Terraform · SA deng-pipeline, impersonated]
+    gcs[(GCS data lake<br/>raw/markets/ingest_date=…<br/>raw/price_history/ingest_date=…)]
+    subgraph BQ[BigQuery europe-west6]
+      raw[(raw<br/>external tables over GCS<br/>ingestion_log)]
+      stg[(staging<br/>stg_* views · build_* views<br/>candidate_* tables)]
+      marts[(marts<br/>dim_market · fct_market_snapshot<br/>fct_price_daily · mart_calibration_summary)]
+    end
+  end
+
+  analyst([Analyst<br/>calibration / ML])
+
+  gamma --> t1
+  clob --> t2
+  t1 -->|NDJSON, no local copy| gcs
+  t2 -->|JSON, no local copy| gcs
+  gcs --> raw --> stg
+  stg --> marts
+  t3 -->|write · audit · publish in 1 transaction| marts
+  t4 -.->|checks| marts
+  marts --> analyst
+  K -.->|STORAGE_BACKEND=postgres| pg

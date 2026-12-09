@@ -19,6 +19,12 @@ class Settings:
     pg_user: str = field(default_factory=lambda: _env("PG_USER", "polymarket"))
     pg_password: str = field(default_factory=lambda: _env("PG_PASSWORD", ""))
 
+    # postgres = local stack (development, tests); gcp = GCS data lake + BigQuery (production)
+    storage_backend: str = field(default_factory=lambda: _env("STORAGE_BACKEND", "postgres").lower())
+    gcp_project: str = field(default_factory=lambda: _env("GCP_PROJECT", ""))
+    gcs_bucket: str = field(default_factory=lambda: _env("GCS_BUCKET", ""))
+    bq_location: str = field(default_factory=lambda: _env("BQ_LOCATION", "europe-west6"))
+
     gamma_base_url: str = field(default_factory=lambda: _env("GAMMA_BASE_URL", "https://gamma-api.polymarket.com"))
     clob_base_url: str = field(default_factory=lambda: _env("CLOB_BASE_URL", "https://clob.polymarket.com"))
     request_interval_seconds: float = field(

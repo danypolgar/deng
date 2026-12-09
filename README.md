@@ -4,11 +4,11 @@
 
 **DENG HS26 · Team 04 · Yazdan Musa & Dániel Polgár**
 
-An end-to-end batch data pipeline that ingests resolved Polymarket prediction markets and their price history and builds curated tables for **calibration research**. The midterm version runs locally (Docker Compose, Kestra, PostgreSQL). The final version moves storage and transformations to Google Cloud (GCS, BigQuery).
+An end-to-end batch data pipeline that ingests resolved Polymarket prediction markets and their price history and builds curated tables for **calibration research**. **Production (final):** Kestra runs the pipeline daily. The API responses go straight into a **GCS data lake**, and **BigQuery** builds the curated tables from the lake. Terraform provisions the GCP resources. The midterm version, which runs locally (Docker Compose, Kestra, PostgreSQL), stays as the development and test path (`STORAGE_BACKEND=postgres`).
 
-**Reviewers:** go straight to [9. Setup and verification](#9-setup-and-verification). A full run takes about 15 minutes and needs only Docker.
+**Reviewers:** for the **final (cloud) pipeline**, do [10.1–10.2](#101-prerequisites) and then [10.11 Run the production pipeline on Google Cloud](#1011-run-the-production-pipeline-on-google-cloud). It needs Docker, Terraform, the gcloud CLI and a GCP project with billing. The local midterm pipeline ([10.3](#103-run-the-pipeline)) needs only Docker.
 
-**Contents:** [1. Use case](#1-problem-and-use-case) · [2. Data source](#2-data-source) · [3. Scope](#3-scope) · [4. Architecture v0.1](#4-architecture-v01-initial-plan) · [5. Architecture v0.2](#5-architecture-v02-midterm) · [6. Data model](#6-data-model) · [7. Plan](#7-project-plan--backlog) · [8. Challenges](#8-anticipated-challenges) · [9. Setup and verification](#9-setup-and-verification) · [10. Repository](#10-repository-structure) · [11. Limitations](#11-known-limitations)
+**Contents:** [1. Use case](#1-problem-and-use-case) · [2. Data source](#2-data-source) · [3. Scope](#3-scope) · [4. Architecture v0.1](#4-architecture-v01-initial-plan) · [5. Architecture v0.2](#5-architecture-v02-midterm) · [6. Architecture v1.0 (final)](#6-architecture-v10-final) · [7. Data model](#7-data-model) · [8. Plan](#8-project-plan--backlog) · [9. Challenges](#9-anticipated-challenges) · [10. Setup and verification](#10-setup-and-verification) · [11. Repository](#11-repository-structure) · [12. Limitations](#12-known-limitations)
 
 ---
 
@@ -27,7 +27,7 @@ In a perfectly calibrated market, events priced at x% happen x% of the time. Dev
 **Data product:**
 1. **`fct_market_snapshot`**: one row per resolved market per horizon (30, 7 and 1 days before close). It holds the implied probability at that point and the actual outcome. This is the core table for calibration analysis and optional ML modelling (predicting resolution).
 2. **`mart_calibration_summary`**: calibration by probability bucket × category × horizon (market count, mean implied probability, observed frequency, Brier score).
-3. Supporting dimension and fact tables (see [Data model](#6-data-model)).
+3. Supporting dimension and fact tables (see [Data model](#7-data-model)).
 
 **Example analyst questions**
 - Are politics markets better calibrated than crypto markets?
@@ -88,7 +88,7 @@ CLOB `/prices-history`:
 | Multi-outcome events (neg-risk groups) | Treat each binary Yes/No market as its own row and keep `event_id` for grouping |
 | Price-history API quirks (e.g. explicit `startTs`/`endTs` windows can return empty results) | Use `interval=max` with daily fidelity and filter the time range downstream |
 | API rate limits and transient errors | Retries with exponential backoff, request throttling and idempotent writes |
-| Gamma offset paging is capped at ~2,000 rows; the keyset endpoint answers HTTP 500 when a query runs longer than ~2 s, so newest-first paging cannot reach back the full 30 days (found during implementation) | Page with `/markets/keyset` (cursor, page size 100) and retry 5xx. Read the part of the window the paging cannot reach in 7-day `endDate` slices (see [Known limitations](#11-known-limitations)) |
+| Gamma offset paging is capped at ~2,000 rows; the keyset endpoint answers HTTP 500 when a query runs longer than ~2 s, so newest-first paging cannot reach back the full 30 days (found during implementation) | Page with `/markets/keyset` (cursor, page size 100) and retry 5xx. Read the part of the window the paging cannot reach in 7-day `endDate` slices (see [Known limitations](#12-known-limitations)) |
 | Requests without a `User-Agent` header get HTTP 403 from Cloudflare | The HTTP client always sends a `User-Agent` |
 
 ---
@@ -195,42 +195,139 @@ Every Kestra task starts a container from the same image, `deng-pipeline:latest`
 
 ---
 
-## 6. Data model
+## 6. Architecture v1.0 (final)
 
-| Table | Grain (one row = …) | Purpose | Status |
+```mermaid
+flowchart LR
+  subgraph SRC[Polymarket public APIs]
+    gamma[Gamma API<br/>/markets/keyset]
+    clob[CLOB API<br/>/prices-history]
+  end
+  subgraph DC[Docker Compose · deng-pipeline image]
+    subgraph K[Kestra flow polymarket_pipeline_gcp<br/>daily 02:00 UTC · retries · backfill inputs · concurrency 1]
+      t1[ingest_markets] --> t2[ingest_prices] --> t3[transform] --> t4[dq_check]
+    end
+    pg[(PostgreSQL<br/>local dev path<br/>flow polymarket_pipeline)]
+  end
+  subgraph GCP[Google Cloud · provisioned by Terraform · SA deng-pipeline, impersonated]
+    gcs[(GCS data lake<br/>raw/markets/ingest_date=…<br/>raw/price_history/ingest_date=…)]
+    subgraph BQ[BigQuery europe-west6]
+      raw[(raw<br/>external tables over GCS<br/>ingestion_log)]
+      stg[(staging<br/>stg_* views · build_* views<br/>candidate_* tables)]
+      marts[(marts<br/>dim_market · fct_market_snapshot<br/>fct_price_daily · mart_calibration_summary)]
+    end
+  end
+  analyst([Analyst<br/>calibration / ML])
+  gamma --> t1
+  clob --> t2
+  t1 -->|NDJSON, no local copy| gcs
+  t2 -->|JSON, no local copy| gcs
+  gcs --> raw --> stg
+  stg --> marts
+  t3 -->|write · audit · publish in 1 transaction| marts
+  t4 -.->|checks| marts
+  marts --> analyst
+  K -.->|STORAGE_BACKEND=postgres| pg
+```
+
+Source: [`docs/architecture-v1.0.mmd`](docs/architecture-v1.0.mmd). GitHub renders the diagram from the Mermaid source. Compare with [v0.1](#4-architecture-v01-initial-plan) (plan) and [v0.2](#5-architecture-v02-midterm) (midterm).
+
+**Production path.** The Kestra flow `polymarket_pipeline_gcp` runs the same four CLI commands as at the midterm, in the same image. The only difference is `STORAGE_BACKEND=gcp`. Every task container gets the GCP credentials file mounted read-only:
+
+1. `ingest_markets` pages through Gamma and writes **one NDJSON object per run** to `gs://<bucket>/raw/markets/ingest_date=YYYY-MM-DD/<execution id>.jsonl`. Each line holds `market_id`, `closed_time`, `run_id`, `ingested_at` and the unchanged API record as JSON text.
+2. `ingest_prices` writes **one object per market and run** to `gs://<bucket>/raw/price_history/ingest_date=…/<market_id>__<execution id>.json`.
+3. `transform` runs in BigQuery. It **writes** each curated table as a candidate (`staging.candidate_*`) from its build view (`staging.build_*`) and **audits** the candidates with the data-quality checks. If every error-level check passes, it **publishes** all three tables to `marts` in **one multi-statement transaction**. Otherwise `marts` is not touched, the candidates stay in `staging` for inspection, and the task fails.
+4. `dq_check` runs the same checks on the published tables (`marts.dq_results`).
+
+The API responses go from the task container straight to GCS, with no local file in between. The pipeline still needs the API (Gamma, CLOB) and GCP to be reachable.
+
+### Changes since v0.2
+
+| Area | v0.2 (midterm) | v1.0 (final) | Why |
 |---|---|---|---|
-| `raw.markets` | one Gamma market (latest version) | Unchanged source record (JSONB) | ✅ midterm |
-| `raw.price_history` | one market | Unchanged CLOB price series of the Yes token (JSONB) | ✅ midterm |
-| `raw.ingestion_log` | one pipeline step execution | Run log and incremental watermark | ✅ midterm |
-| `staging.stg_markets` | one market | Parsed, typed, categorised, scope decision | ✅ midterm |
-| `staging.stg_price_history` | one market × price point | Typed price series | ✅ midterm |
-| `marts.fct_market_snapshot` | one in-scope market × one horizon (30/7/1 days) | Implied probability at the horizon plus the outcome. Core table for calibration and ML. | ✅ midterm |
-| `marts.mart_calibration_summary` | one category × horizon × probability bucket | Market count, avg. implied probability, observed frequency, Brier score | ✅ midterm |
-| `marts.dq_results` | one data-quality check | Failing-row count and severity | ✅ midterm |
-| `dim_event` | one Polymarket event | Groups related markets, holds category and tags | final |
-| `dim_market` | one binary market | Question, dates, volume, category, resolved outcome (0/1) | final |
-| `fct_price_daily` | one market × one day | Daily Yes-token price (implied probability) | final |
+| Storage | PostgreSQL | **GCS lake + BigQuery** (production). PostgreSQL kept as `STORAGE_BACKEND=postgres` for development and the SQL integration tests | The course requires cloud storage for production. The local path stays useful: fast tests, no cloud costs, offline development. Both backends implement the same `Store` interface ([`store.py`](ingestion/polymarket_pipeline/store.py)), so `cli.py` is the same for both. |
+| Lake layout | – (v0.1 plan: one partition per load date, overwritten) | **Append-only** objects under `ingest_date=` partitions. Object names contain the Kestra execution id. Staging keeps the **latest** record per market. | Overwriting a load-date partition would lose markets that an earlier run of the same day loaded. Append-only keeps a full audit trail of every fetch and needs no deletes. A Kestra retry writes the same object names again, and the dedup in staging makes reruns idempotent ([10.11](#1011-run-the-production-pipeline-on-google-cloud) step 13). |
+| Raw layer in BigQuery | – | **External tables** over the lake (hive-partitioned by `ingest_date`) | The lake stays the only copy of the raw data, so no load job can get out of sync with it. At ~80 MB, a full scan costs nothing. At a larger scale we would load the data into native partitioned raw tables (see [Known limitations](#12-known-limitations)). |
+| Transformation tool | v0.1 plan: dbt | **Plain BigQuery SQL** ([`transformations/sql/bigquery/`](transformations/sql/bigquery/)) run by the same CLI | The same rules as the PostgreSQL SQL, file by file, and the same publish-only-if-checks-pass behaviour. dbt would add a second tool and project layout without a feature we need at this size (we already have tests, checks and a run log). |
+| Publishing | one PostgreSQL transaction | **Write-audit-publish**: candidate tables, then checks, then one BigQuery transaction (`DELETE` + `INSERT` for all three tables) | BigQuery DDL cannot run inside a transaction, so the rebuild happens beforehand in candidate tables. Analysts never see a half-published or failing state, and the three tables always come from the same build. |
+| Incremental marts | v0.2 note: "BigQuery will use `MERGE`" | **Full rebuild** on every run (~30 s) | 1,039 markets and 3,057 snapshot rows. `MERGE` would add complexity and gain nothing. A full rebuild also applies a rule change (e.g. a new tag mapping) to all history at once. |
+| Data model | `fct_market_snapshot` + summary | + **`dim_market`** (dimension) and **`fct_price_daily`** (fact). `dim_event` from v0.1 **dropped** | `event_id` and `event_title` are attributes of the market, and no analysis groups by event attributes. A separate event dimension would hold two columns. |
+| Security | DB passwords in `.env` | GCP access through a **service account with least privilege** (objects in one bucket, data editor on three datasets, job user). **No key file:** operators impersonate it with short-lived tokens. | A leaked file gives no long-lived access, and no secret is committed or put into the image. |
+| Schedule | local flow, daily | the **GCP flow** is scheduled daily at 02:00 UTC. The local flow runs only manually (schedule `disabled`). | Only one production schedule calls the API. |
 
-Partitioning and clustering (final): `fct_price_daily` is partitioned by `price_date` and clustered by `market_id`. `fct_market_snapshot` is clustered by `category, horizon_days`.
+### Infrastructure (Terraform)
 
----
+[`terraform/`](terraform/) provisions everything the pipeline needs. It does not create tables: the pipeline creates those (`init-db`) next to the SQL that uses them.
 
-## 7. Project plan / backlog
-
-| Week | Milestone | Tasks |
+| Resource | Settings | Why |
 |---|---|---|
-| 3 (01.10) | **Initial pitch** | README, use case, data-source analysis, Architecture v0.1, backlog |
-| 4 | | Python ingestion for Gamma + CLOB, PostgreSQL schema, Docker Compose |
-| 5 | | Kestra flow: schedule, retries, backfill by date parameter |
-| 6 (22.10) | **Midterm submission** | First transformation (`fct_market_snapshot` in Postgres), Architecture v0.2, setup and verification docs |
-| 8–10 | | Terraform (GCS, BigQuery, service account), cloud ingestion direct to GCS |
-| 11 | | BigQuery external/native tables, partitioning and clustering |
-| 12 | | dbt models (staging → dims/facts → marts), tests, docs |
-| 13 (10.12) | **Final submission** | Data-quality checks, safe reruns, final architecture, verification queries, known limitations |
+| APIs | storage, bigquery, iam, iamcredentials | Needed for the resources below and for impersonation |
+| `google_storage_bucket.lake` | `europe-west6`, uniform bucket-level access, public access prevention **enforced**, versioning with deletion of noncurrent versions after 7 days, `force_destroy = false` | A private lake. An accidental overwrite can be undone for 7 days, and `terraform destroy` cannot silently delete data. |
+| `google_bigquery_dataset` × 3 | `raw`, `staging`, `marts` in the **same location as the bucket** | External tables need the bucket and the dataset in the same location. The datasets mirror the PostgreSQL schemas. |
+| `google_service_account.pipeline` | `deng-pipeline` | The identity the pipeline runs as |
+| IAM | `storage.objectAdmin` **on the bucket only**, `bigquery.dataEditor` **on the three datasets only**, `bigquery.jobUser` on the project, `iam.serviceAccountTokenCreator` on the service account for the `operators` | Least privilege. No credentials are written to the code, `.tfvars` or Terraform state. |
+
+## 7. Data model
+
+The final model is in BigQuery. It is a **star schema**: two fact tables share the dimension `dim_market`.
+
+| Table | Layer · type | Grain (one row = …) | Purpose |
+|---|---|---|---|
+| `raw.markets` | raw · external table over GCS | one market record written by one run (several per market over time) | Unchanged Gamma record (JSON text) plus `closed_time`, `run_id`, `ingested_at` |
+| `raw.price_history` | raw · external table over GCS | one price-history fetch (market × run) | Unchanged CLOB response plus `point_count`, `fetched_at` |
+| `raw.ingestion_log` | raw · native table | one pipeline step execution | Run log and incremental watermark |
+| `staging.stg_markets` | staging · view | one market (latest record) | Parsed, typed, categorised, scope decision with `exclusion_reason` |
+| `staging.stg_price_fetches` | staging · view | one market (latest fetch) | `fetch_attempts`, `point_count`: drives the retry of empty histories |
+| `staging.stg_price_history` | staging · view | one market × price point | Typed price series |
+| **`marts.dim_market`** | mart · **dimension** | one in-scope binary market | Question, event, category, tags, dates, volume, resolved **outcome** (0/1) |
+| **`marts.fct_market_snapshot`** | mart · **fact** | one in-scope market × one horizon (30/7/1 days before close) | Measures: `implied_prob`, `squared_error`, `staleness_hours`, `prob_bucket`. **The core table for calibration and the ML training set** (features at the horizon → `outcome` label). |
+| **`marts.fct_price_daily`** | mart · **fact** | one in-scope market × one day | Daily Yes price and `days_to_close`, for price trajectories and ML features beyond the three fixed horizons |
+| `marts.mart_calibration_summary` | mart · view | one category × horizon × 10% probability bucket (+ `category = 'all'`) | Market count, mean implied probability, observed frequency, calibration gap, Brier score. Directly answers the analyst questions in [section 1](#1-problem-and-use-case). |
+| `marts.dq_results` | mart · view | one data-quality check | Failing-row count and severity on the published tables |
+
+Key: `market_id` links each fact to `dim_market` (checked by `snapshot_market_in_dim_market`). `fct_market_snapshot` also carries `category`, `closed_date` and `volume_usd` from the dimension on purpose: `category` and `closed_date` are its partition and cluster keys, so the usual filters prune data without a join.
+
+**How an analyst uses it:**
+```sql
+-- Calibration of high-volume politics markets 7 days before close, by bucket.
+select f.prob_bucket, count(*) n, avg(f.implied_prob) priced, avg(f.outcome) happened
+  from marts.fct_market_snapshot f join marts.dim_market d using (market_id)
+ where f.category = 'politics' and f.horizon_days = 7 and d.volume_usd > 100000
+ group by 1 order by 1;
+```
+
+### Partitioning and clustering
+
+| Table | Partitioned by | Clustered by | Query pattern it serves |
+|---|---|---|---|
+| `fct_market_snapshot` | `DATE_TRUNC(closed_date, MONTH)` | `category, horizon_days` | Analysts compare periods ("markets that closed in Q4") and always group or filter by category and horizon (every question in section 1, and the summary view). |
+| `fct_price_daily` | `DATE_TRUNC(price_date, MONTH)` | `market_id` | Time-range scans for features, and the trajectory of single markets (`where market_id = …`). |
+| `dim_market` | – (small) | `category, market_id` | Joins on `market_id`, filters on category |
+| `raw.ingestion_log` | `TIMESTAMP_TRUNC(started_at, MONTH)` | – | The watermark and the run history read recent rows |
+| `raw.*` external | hive partitions `ingest_date` in the lake | – | Lets a query restrict the read to certain load days |
+
+**Monthly, not daily** partitions: one day holds only ~30–100 in-scope markets (snapshot) or a few thousand prices, so daily partitions would be tiny and close to BigQuery's partition limit after a few years of backfill. Monthly partitions still prune by period. Honest note: at the current size (3,057 snapshot rows, 108,058 daily prices) pruning saves almost nothing. The layout is chosen for a 12-month-plus backfill, which `LOOKBACK_DAYS` allows. The resulting partitions can be checked with query 8 in [10.11](#1011-run-the-production-pipeline-on-google-cloud).
+
+The local PostgreSQL path ([`transformations/sql/`](transformations/sql/)) builds the same `raw` → `staging` → `fct_market_snapshot` → `mart_calibration_summary` chain. It does not build `dim_market` and `fct_price_daily`: those exist only in production. For the same window, both paths give the same snapshot rows (checked on 2026-12-09: 36 of 36 rows identical).
 
 ---
 
-## 8. Anticipated challenges
+## 8. Project plan / backlog
+
+| Week | Milestone | Tasks | Status |
+|---|---|---|---|
+| 3 (01.10) | **Initial pitch** | README, use case, data-source analysis, Architecture v0.1, backlog | ✅ |
+| 4 | | Python ingestion for Gamma + CLOB, PostgreSQL schema, Docker Compose | ✅ |
+| 5 | | Kestra flow: schedule, retries, backfill by date parameter | ✅ |
+| 6 (22.10) | **Midterm submission** | First transformation (`fct_market_snapshot` in Postgres), Architecture v0.2, setup and verification docs | ✅ |
+| 8–10 | | Terraform (GCS, BigQuery, service account), cloud ingestion direct to GCS | ✅ |
+| 11 | | BigQuery external tables, partitioning and clustering | ✅ |
+| 12 | | ~~dbt models~~ → BigQuery SQL with write-audit-publish (see [section 6](#changes-since-v02)), `dim_market`, `fct_price_daily` | ✅ (changed) |
+| 13 (10.12) | **Final submission** | Data-quality checks, safe reruns, final architecture, verification queries, known limitations | ✅ |
+
+---
+
+## 9. Anticipated challenges
 
 - Correctly determining the **resolved outcome** and handling disputed or voided markets
 - Choosing a **consistent close timestamp** for horizon calculation
@@ -241,11 +338,11 @@ Partitioning and clustering (final): `fct_price_daily` is partitioned by `price_
 
 ---
 
-## 9. Setup and verification
+## 10. Setup and verification
 
 The procedures in this section use ASD-STE100 style: one action for each step, followed by the result.
 
-### 9.1 Prerequisites
+### 10.1 Prerequisites
 
 Make sure that you have:
 
@@ -254,14 +351,19 @@ Make sure that you have:
 - Free ports **8080** (Kestra) and **5433** (PostgreSQL). You can change these ports in `.env`.
 - An internet connection.
 
+For the production pipeline on Google Cloud ([10.11](#1011-run-the-production-pipeline-on-google-cloud)) you also need:
+
+- A GCP project with billing enabled, where your Google account is **Owner** (Terraform creates IAM bindings).
+- [Terraform](https://developer.hashicorp.com/terraform/install) ≥ 1.6 and the [gcloud CLI](https://cloud.google.com/sdk/docs/install) (includes `bq`).
+
 You do not need:
 
-- API keys or cloud credentials.
-- A VPN in Switzerland. The pipeline gets around the Swiss DNS block itself (see [Known limitations](#11-known-limitations)).
+- API keys for Polymarket, or a service-account key file.
+- A VPN in Switzerland. The pipeline gets around the Swiss DNS block itself (see [Known limitations](#12-known-limitations)).
 
 > **Note:** In Switzerland, `curl` to the Polymarket API can fail on your computer. The pipeline still works. This is expected.
 
-### 9.2 Start the environment
+### 10.2 Start the environment
 
 1. Clone the repository:
    ```bash
@@ -280,11 +382,11 @@ You do not need:
    **Result:** Docker builds the image `deng-pipeline:latest` and starts PostgreSQL and Kestra. The `pipeline` service creates the database schemas and stops with exit code 0. This is correct.
 4. Wait approximately 30 seconds. Kestra must start completely.
 
-### 9.3 Run the pipeline
+### 10.3 Run the pipeline
 
 1. Open **http://localhost:8080** in a browser.
    **Result:** The Kestra login page opens.
-   > **Note:** If the page shows `404 page not found`, another program uses port 8080. Do the steps in [Troubleshooting](#99-troubleshooting).
+   > **Note:** If the page shows `404 page not found`, another program uses port 8080. Do the steps in [Troubleshooting](#109-troubleshooting).
 2. Log in with the values from `.env`:
    - Email: `KESTRA_USER` (default `admin@kestra.io`)
    - Password: `KESTRA_PASSWORD` (default `ChangeMe123`)
@@ -295,19 +397,19 @@ You do not need:
 7. Click **Execute** again.
    **Result:** The first execution starts. This execution is the 30-day backfill.
 8. Wait 8 to 12 minutes.
-   > **Note:** `ingest_markets` takes approximately 7 minutes: Gamma cannot page back the full 30 days, so the pipeline reads the oldest days in `endDate` slices (see [Known limitations](#11-known-limitations)). `ingest_prices` takes approximately 2 to 3 minutes for approximately 1,000 price histories. Later executions are incremental and take 10 to 20 seconds.
+   > **Note:** `ingest_markets` takes approximately 7 minutes: Gamma cannot page back the full 30 days, so the pipeline reads the oldest days in `endDate` slices (see [Known limitations](#12-known-limitations)). `ingest_prices` takes approximately 2 to 3 minutes for approximately 1,000 price histories. Later executions are incremental and take 10 to 20 seconds.
 9. Make sure that all 4 tasks show `SUCCESS`:
    `ingest_markets` → `ingest_prices` → `transform` → `dq_check`
 10. Optional: Open the **Logs** tab of `dq_check`.
     **Result:** Each check shows `PASS` or `WARN`. No check shows `FAIL`.
 
-> **Note:** The schedule runs the pipeline each day at 02:00 UTC. For this reason, you must start the first execution manually.
+> **Note:** This local flow has no active schedule (the daily 02:00 UTC schedule belongs to the production flow `polymarket_pipeline_gcp`). Start each execution manually.
 
 ![Successful 30-day backfill in Kestra (2026-10-24): ingest_markets 4m 11s, ingest_prices 3m 13s, transform 1.7s, dq_check 1.5s, total 7m 28s](docs/screenshots/kestra-execution.png)
 
 *Reference run, 2026-10-24: first execution (30-day backfill), all 4 tasks succeeded in 7 m 28 s. Task order top to bottom: `ingest_markets`, `ingest_prices`, `transform`, `dq_check`.*
 
-### 9.4 Rerun or backfill a time window
+### 10.4 Rerun or backfill a time window
 
 1. In Kestra, open the flow **`polymarket_pipeline`**.
 2. Click **Execute**.
@@ -315,10 +417,10 @@ You do not need:
 4. Set `window_end`. Example: `2026-10-12T00:00:00Z`.
 5. Click **Execute** again.
    **Result:** The pipeline reads the markets that closed in this window again. It gets their price histories again and rebuilds the marts.
-6. Do query 5 in [9.7](#97-verify-the-data) before and after the rerun.
+6. Do query 5 in [10.7](#107-verify-the-data) before and after the rerun.
    **Result:** The row counts are the same. Each write is an upsert or a replace, so a rerun does not make duplicates.
 
-### 9.5 Recover a failed execution
+### 10.5 Recover a failed execution
 
 Do one of these steps:
 
@@ -327,7 +429,7 @@ Do one of these steps:
 
 > **Note:** A manual window (9.4) does not move the watermark. If the 30-day backfill failed, the next execution with empty inputs does the full backfill again.
 
-### 9.6 Run the steps without Kestra (optional)
+### 10.6 Run the steps without Kestra (optional)
 
 You can run each step manually. The steps use the same image and the same commands as Kestra:
 
@@ -338,7 +440,7 @@ docker compose run --rm pipeline python -m polymarket_pipeline transform
 docker compose run --rm pipeline python -m polymarket_pipeline dq-check
 ```
 
-### 9.7 Verify the data
+### 10.7 Verify the data
 
 1. Open a SQL shell:
    ```bash
@@ -374,13 +476,13 @@ select prob_bucket, market_count, mean_implied_prob, observed_frequency, calibra
 ```
 The numbers change with the day of the backfill.
 
-### 9.8 Run the tests
+### 10.8 Run the tests
 
 1. Run this command:
    ```bash
    docker compose run --rm test
    ```
-   **Result:** `31 passed`. 16 are unit tests. 15 are SQL integration tests: they make a temporary database, load fixture markets with known correct results, run the real SQL files and delete the database after the test.
+   **Result:** `35 passed`. 20 are unit tests (4 of them check the BigQuery SQL offline: same tag map as PostgreSQL, every placeholder filled in, every curated table has a build view and a published table). 15 are SQL integration tests: they make a temporary database, load fixture markets with known correct results, run the real SQL files and delete the database after the test.
 
 > **Note:** The `test` service uses the `test` stage of the Dockerfile (runtime image + pytest + tests). `docker compose up` does not start it.
 
@@ -389,7 +491,7 @@ The numbers change with the day of the backfill.
 > **Note:** You can also run the tests locally with Python 3.12:
 > `pip install -r ingestion/requirements-dev.txt && cd ingestion && python -m pytest`
 
-### 9.9 Troubleshooting
+### 10.9 Troubleshooting
 
 | If | Then |
 |---|---|
@@ -399,7 +501,7 @@ The numbers change with the day of the backfill.
 | `ingest_markets` shows connection timeouts | Make sure that your network allows HTTPS to `1.1.1.1`. If it does not, set `DOH_URL=` (empty) in `.env` and use a VPN. |
 | Kestra does not show a change in `orchestration/flows/` | Run `docker compose restart kestra`. Kestra reads the flows only when it starts. |
 
-### 9.10 Stop or reset
+### 10.10 Stop or reset
 
 - To stop and keep the data:
   ```bash
@@ -411,44 +513,187 @@ The numbers change with the day of the backfill.
   ```
   > **Caution:** This deletes all data. The next start does the 30-day backfill again.
 
+### 10.11 Run the production pipeline on Google Cloud
+
+This section creates the GCP resources, connects the pipeline to them and runs it from Kestra. Do 10.1 and 10.2 first. Replace `<project-id>` with your GCP project ID.
+
+**Create the infrastructure**
+
+1. Log in to Google Cloud. Each command opens a browser:
+   ```bash
+   gcloud auth login
+   gcloud auth application-default login     # credentials for Terraform
+   gcloud config set project <project-id>
+   ```
+2. Make the Terraform variables file:
+   ```bash
+   cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+   ```
+3. In `terraform/terraform.tfvars`, set `project_id` and `operators = ["user:<your Google email>"]`.
+4. Create the resources:
+   ```bash
+   terraform -chdir=terraform init
+   terraform -chdir=terraform apply
+   ```
+   **Result:** `Apply complete! Resources: 15 added`. You have the bucket `<project-id>-polymarket-lake`, the datasets `raw`, `staging` and `marts`, and the service account `deng-pipeline@<project-id>.iam.gserviceaccount.com`.
+5. Show the values for `.env`:
+   ```bash
+   terraform -chdir=terraform output env
+   ```
+   Copy `GCP_PROJECT`, `GCS_BUCKET` and `BQ_LOCATION` into `.env`.
+
+**Give the pipeline its credentials (no key file)**
+
+6. Make a credentials file that impersonates the service account, then restore your own credentials for Terraform:
+   ```bash
+   gcloud auth application-default login \
+     --impersonate-service-account="$(terraform -chdir=terraform output -raw service_account)"
+   cp ~/.config/gcloud/application_default_credentials.json ~/.config/gcloud/deng-pipeline-adc.json
+   gcloud auth application-default login     # optional: your own credentials again, for Terraform
+   ```
+   `.env.example` already contains `GCP_CREDENTIALS_FILE=${HOME}/.config/gcloud/deng-pipeline-adc.json`. Make sure that this line is in your `.env`.
+   > **Note:** The file contains no service-account key. It holds your login, which may get short-lived (1 h) tokens for the service account. The pipeline can do only what the service account can do.
+
+   > **Note:** A new IAM permission can take up to 5 minutes to apply. Until then, step 7 fails with `Permission 'iam.serviceAccounts.getAccessToken' denied`. Wait and try again.
+7. Create the tables and views in BigQuery:
+   ```bash
+   docker compose build pipeline
+   docker compose --profile gcp run --rm pipeline-gcp
+   ```
+   **Result:** the last line is `Schema is up to date (gcp)`.
+8. Restart Kestra, so that it gets the new values from `.env`:
+   ```bash
+   docker compose up -d
+   ```
+
+**Run and verify**
+
+9. In Kestra (http://localhost:8080), open the flow **`polymarket_pipeline_gcp`** and click **Execute** with empty inputs.
+   **Result:** the first execution is the 30-day backfill. All 4 tasks show `SUCCESS` after approximately 6 minutes.
+
+   *Reference run, 2026-12-09:* `ingest_markets` 2 m 14 s, `ingest_prices` 2 m 57 s, `transform` 36 s, `dq_check` 5 s, total 5 m 54 s. 8,727 markets and 1,027 price histories in the lake (~83 MB).
+10. Look at the lake:
+    ```bash
+    gcloud storage ls "gs://<project-id>-polymarket-lake/raw/markets/"
+    ```
+    **Result:** one `ingest_date=YYYY-MM-DD/` folder per load day (plus the empty `ingest_date=1970-01-01/_init.jsonl` that `init-db` creates).
+11. Do the queries below in the [BigQuery console](https://console.cloud.google.com/bigquery) or with `bq query --use_legacy_sql=false '<query>'`. Compare each result with the comment.
+
+```sql
+-- 1. Run log. Expect status = success for markets, prices, transform, dq_check.
+select run_id, step, status, window_start, window_end, records_fetched, records_loaded, records_failed, finished_at
+  from raw.ingestion_log order by started_at desc limit 12;
+
+-- 2. Lake vs. curated: raw_rows >= markets (append-only lake), dim_market = in-scope markets.
+select (select count(*) from raw.markets) raw_rows, (select count(distinct market_id) from raw.markets) markets,
+       (select count(*) from staging.stg_markets where in_scope) in_scope, (select count(*) from marts.dim_market) dim_market;
+
+-- 3. Scope decisions (in scope ~1,000, the rest excluded with a reason).
+select coalesce(exclusion_reason, '(in scope)') reason, count(*) n from staging.stg_markets group by 1 order by 2 desc;
+
+-- 4. Core fact table per category and horizon (~3,000 rows in total).
+select category, horizon_days, count(*) n from marts.fct_market_snapshot group by 1, 2 order by 1, 2;
+
+-- 5. Grain / idempotency: both numbers equal, before and after a rerun (step 13).
+select count(*) as row_count, count(distinct format('%s|%d', market_id, horizon_days)) as distinct_keys
+  from marts.fct_market_snapshot;
+
+-- 6. Data-quality checks on the published tables: every 'error' check has failing_rows = 0.
+select * from marts.dq_results order by severity, check_name;
+
+-- 7. The analyst's view: calibration 7 days before close, all categories.
+select prob_bucket, market_count, mean_implied_prob, observed_frequency, calibration_gap, brier_score
+  from marts.mart_calibration_summary where category = 'all' and horizon_days = 7 order by prob_bucket;
+
+-- 8. Partitioning: one partition per month of closed_date / price_date.
+select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTITIONS
+ where table_name like 'fct%' order by 1, 2;
+```
+
+*Reference values, 2026-12-09:* query 2 gives 8,727 markets, 1,039 in scope, 1,039 `dim_market` rows. Query 5 gives 3,057 = 3,057. Query 6 shows 12 `error` and 3 `warn` checks, all with 0 failing rows.
+
+12. Optional: run the steps without Kestra, with the same image:
+    ```bash
+    docker compose --profile gcp run --rm pipeline-gcp python -m polymarket_pipeline ingest-markets --start 2026-12-01 --end 2026-12-03
+    docker compose --profile gcp run --rm pipeline-gcp python -m polymarket_pipeline transform
+    ```
+13. Rerun a window (idempotency). Execute `polymarket_pipeline_gcp` with `window_start = 2026-12-01T00:00:00Z` and `window_end = 2026-12-03T00:00:00Z`. Do queries 2 and 5 again.
+    **Result:** `raw_rows` is larger (the lake keeps every fetch), but `markets`, `dim_market` and query 5 do not change. *Reference: raw_rows 8,727 → 9,088, every curated count unchanged.*
+14. Optional: see the write-audit-publish gate fail safely. Upload a price outside [0, 1] for one market:
+    ```bash
+    M=$(bq query --use_legacy_sql=false --format=csv 'select market_id from marts.dim_market limit 1' | tail -1)
+    echo "{\"market_id\":\"$M\",\"token_id\":\"x\",\"run_id\":\"dq-test\",\"fetched_at\":\"2030-01-01 00:00:00+00:00\",\"point_count\":1,\"payload\":\"{\\\"history\\\":[{\\\"t\\\":1764000000,\\\"p\\\":1.5}]}\"}" > /tmp/bad.json
+    gcloud storage cp /tmp/bad.json "gs://<project-id>-polymarket-lake/raw/price_history/ingest_date=2030-01-01/dq-test.json"
+    docker compose --profile gcp run --rm pipeline-gcp python -m polymarket_pipeline transform
+    ```
+    **Result:** `FAIL stg_price_in_0_1`, `FAIL price_daily_in_0_1`, `the marts were not changed`, exit code 1. Query 5 and `max(built_at)` of `marts.fct_market_snapshot` do not change. Remove the test object again:
+    ```bash
+    gcloud storage rm "gs://<project-id>-polymarket-lake/raw/price_history/ingest_date=2030-01-01/dq-test.json"
+    ```
+
+**Remove the cloud resources**
+
+15. The bucket and the datasets are protected against accidental deletion. Empty them first, then destroy:
+    ```bash
+    gcloud storage rm -r "gs://<project-id>-polymarket-lake/**"
+    for d in raw staging marts; do bq rm -r -f -d "<project-id>:$d"; done
+    terraform -chdir=terraform destroy
+    ```
+    > **Caution:** This deletes all cloud data.
+
+| If | Then |
+|---|---|
+| `Permission 'iam.serviceAccounts.getAccessToken' denied` | Wait 5 minutes after `terraform apply` (IAM propagation). Make sure that `operators` in `terraform.tfvars` has your account. |
+| `STORAGE_BACKEND=gcp needs GCP_PROJECT and GCS_BUCKET` | Copy the values of `terraform -chdir=terraform output env` into `.env`. For Kestra, run `docker compose up -d` after the change. |
+| `invalid mount config` / `bind source path does not exist` | `GCP_CREDENTIALS_FILE` in `.env` must be the absolute path of the file from step 6. |
+| Kestra task: `Volumes are disabled` | Run `docker compose up -d` so that Kestra starts with the `volume-enabled` configuration from `docker-compose.yml`. |
+| Linux: `Permission denied` on `/secrets/gcp-credentials.json` | The task runs as uid 10001. Put the credentials file in a directory only you can open and run `chmod 644` on the file (see [Known limitations](#12-known-limitations)). |
+
 ---
 
-## 10. Repository structure
+## 11. Repository structure
 
 ```
 .
 ├── README.md
-├── docs/                       # architecture diagrams (.mmd source + .svg), screenshots
-├── .github/workflows/ci.yml    # GitHub Actions: tests with a Postgres service, Docker build
-├── docker-compose.yml          # postgres, pipeline (image + init-db), kestra, kestra-postgres, test (profile)
+├── docs/                       # architecture diagrams (v0.1, v0.2 .mmd + .svg; v1.0 .mmd, rendered in README), screenshots
+├── .github/workflows/ci.yml    # GitHub Actions: tests with a Postgres service, Docker build, terraform fmt/validate
+├── docker-compose.yml          # postgres, pipeline (image + init-db), pipeline-gcp (profile gcp), kestra, kestra-postgres, test
 ├── .dockerignore               # allowlist: only code, SQL and requirements go into the build
 ├── .env.example                # configuration template (no secrets committed)
+├── terraform/                  # GCP: bucket, datasets, service account, IAM (no keys)
+│   ├── main.tf  variables.tf  outputs.tf  versions.tf
+│   └── terraform.tfvars.example
 ├── ingestion/
 │   ├── Dockerfile              # multi-stage: build (venv) → runtime (deng-pipeline:latest) → test
 │   ├── requirements.txt        # direct dependencies
 │   ├── requirements.lock       # all dependencies, exact versions (installed by the image)
 │   ├── requirements-dev.txt
 │   ├── polymarket_pipeline/    # Python package (CLI: python -m polymarket_pipeline)
-│   │   ├── cli.py              # commands, load-window logic
+│   │   ├── cli.py              # commands, load-window logic (same for both backends)
+│   │   ├── store.py            # Store interface + PostgreSQL backend; STORAGE_BACKEND selects the backend
+│   │   ├── gcp.py              # GCS lake writes, BigQuery schema, write-audit-publish
+│   │   ├── db.py               # PostgreSQL access
 │   │   ├── config.py           # settings from environment variables
 │   │   ├── http_client.py      # throttled session with retries
 │   │   ├── doh.py              # DNS-over-HTTPS for the API hosts (Swiss DNS block)
 │   │   ├── gamma.py            # Gamma API: closed markets (keyset paging)
-│   │   ├── clob.py             # CLOB API: price history
-│   │   └── db.py               # PostgreSQL access
-│   └── tests/                  # unit tests + SQL integration tests (see 9.8)
+│   │   └── clob.py             # CLOB API: price history
+│   └── tests/                  # unit tests + SQL integration tests (see 10.8)
 ├── transformations/sql/
-│   ├── 00_raw.sql              # schemas, raw tables, ingestion log
-│   ├── 10_staging.sql          # tag → category map, staging views, scope rules
-│   ├── 20_fct_market_snapshot.sql
-│   ├── 30_mart_calibration_summary.sql
-│   └── 40_dq_checks.sql
-├── orchestration/flows/
-│   └── polymarket_pipeline.yml # Kestra flow: schedule, retries, backfill inputs
-└── terraform/                  # GCP infrastructure (final milestone, not created yet)
+│   ├── 00_raw.sql … 40_dq_checks.sql   # PostgreSQL (local/dev path)
+│   └── bigquery/
+│       ├── 00_raw.sql          # external tables over the lake, ingestion_log
+│       ├── 10_staging.sql      # tag map, stg_markets, stg_price_fetches, stg_price_history
+│       ├── 20_build.sql        # build views: dim_market, fct_market_snapshot, fct_price_daily
+│       ├── 30_marts.sql        # published tables (partitioning, clustering), calibration summary
+│       └── 40_dq_checks.sql    # checks, run on the candidates (transform) and on marts (dq-check)
+└── orchestration/flows/
+    ├── polymarket_pipeline_gcp.yml   # PRODUCTION: daily schedule, retries, backfill inputs → GCS + BigQuery
+    └── polymarket_pipeline.yml       # local PostgreSQL flow (manual runs)
 ```
 
-## 11. Known limitations
+## 12. Known limitations
 
 - **Access from Switzerland:** Swiss ISPs (e.g. Swisscom) block `*.polymarket.com` via DNS under the Swiss Gambling Act. The pipeline works around this without a VPN:
   - `doh.py` resolves only the two API hosts through DNS-over-HTTPS (`DOH_URL`, default Cloudflare `1.1.1.1`).
@@ -463,6 +708,12 @@ The numbers change with the day of the backfill.
 - **Gamma query timeout:** Gamma stops each query after ~2 s and answers HTTP 500. Paging newest-first by `closedTime`, it cannot get further back than ~38,000 closed markets (all volumes), which since late October 2026 is a bit less than 30 days. `gamma.py` then reads the rest of the window in 7-day `endDate` slices (from 1 year before to 2 years after the gap) and keeps the markets whose `closedTime` falls in it. A slice that also times out is read in `endDate` order. The `WARNING Gamma closedTime paging stopped at …` line in the `ingest_markets` log is expected. Markets without an `endDate` (~0.4%) cannot be found by the fallback, so they are missing from the oldest part of the backfill.
 - **Corrections after close:** incremental runs read markets by close time. A market that is changed after it closed (e.g. a disputed resolution) is only picked up by an explicit rerun of its window.
 - **Empty price histories:** an in-scope market whose CLOB history is empty is fetched again by the next runs, at most 3 times in total. After that it stays empty and the `in_scope_market_with_empty_price_history` warning reports it.
-- **Full rebuild of the marts** on every run: fine at this size (~1 s); the BigQuery version will use incremental `MERGE`.
-- **Local security setup:** Kestra runs as root to use the Docker socket, which gives it control over the host's Docker. Database passwords reach the task containers as Kestra environment variables, and the Kestra login is a basic-auth user from `.env`. This is acceptable for a local development setup, not for production (see [Docker setup](#docker-setup) for what we hardened).
-- **Kestra 2.0 syntax:** flow-level `pluginDefaults` and YAML anchors are not supported, so the shared task settings are repeated in each of the four tasks.
+- **Full rebuild of the marts** on every run: ~1 s in PostgreSQL and ~35 s in BigQuery (mostly job overhead). We kept the full rebuild in BigQuery instead of the `MERGE` planned in v0.1 (see [section 6](#changes-since-v02)). It must be revisited at about 100× the data.
+- **Append-only lake without compaction:** every run adds objects (one per market fetch), and BigQuery reads all of them through the external tables (~83 MB, ~1,000 objects after the backfill). That is fine at this size. For years of data we would load the lake into native, partitioned raw tables and compact old objects. Do **not** add an age-based delete rule to the bucket: staging keeps the latest record of every market, so deleting old objects would silently drop markets.
+- **Kestra runs locally:** the production data path runs entirely through GCP, but the orchestrator is still the Docker Compose Kestra on the developer's computer. The daily schedule runs only while that computer runs. A hosted Kestra (or Cloud Run jobs plus Cloud Scheduler) is out of scope.
+- **Credentials from a user login:** the pipeline impersonates the service account with the operator's login (no key file). If that login is revoked or expires, the pipeline stops until step 6 of [10.11](#1011-run-the-production-pipeline-on-google-cloud) is repeated. An unattended deployment would run on GCP with an attached service account (no file at all).
+- **Credentials file on Linux:** task containers run as uid 10001. On macOS (Docker Desktop) the mounted file is readable. On Linux, a file with mode 600 is not, so it needs mode 644 in a private directory.
+- **Schema changes of a published table:** publishing replaces the rows of the existing `marts` tables (`DELETE` + `INSERT`), because BigQuery cannot run DDL inside a transaction. If a build view gets a new column, delete the `marts` table once (`bq rm`). The next `init-db` creates it again with the new schema.
+- **Two SQL dialects:** the PostgreSQL and BigQuery SQL implement the same rules twice. A unit test keeps the tag map the same in both, and a comparison on 2026-12-09 gave identical snapshot rows (36 of 36) for the same window, but a rule change must be made in both files. Prices are `numeric` in PostgreSQL and `FLOAT64` in BigQuery.
+- **Local security setup (development stack):** Kestra runs as root to use the Docker socket, which gives it control over the host's Docker. Database passwords reach the task containers as Kestra environment variables, and the Kestra login is a basic-auth user from `.env`. This is acceptable for a local development setup, not for production (see [Docker setup](#docker-setup) for what we hardened).
+- **Kestra 2.0 syntax:** flow-level `pluginDefaults` and YAML anchors are not supported, so the shared task settings are repeated in each of the four tasks of each flow.

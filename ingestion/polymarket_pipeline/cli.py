@@ -5,9 +5,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
-from . import clob, db, doh, gamma
+from . import clob, doh, gamma
 from .config import Settings
 from .http_client import ThrottledSession
+from .store import open_store
 
 log = logging.getLogger("polymarket_pipeline")
 
@@ -37,9 +38,9 @@ def resolve_window(
 
 
 def cmd_init_db(settings: Settings, _args) -> int:
-    with db.connect(settings) as conn:
-        db.ensure_schema(conn, settings)
-    log.info("Database schema is up to date")
+    with open_store(settings) as store:
+        store.ensure_schema()
+    log.info("Schema is up to date (%s)", settings.storage_backend)
     return 0
 
 
@@ -52,9 +53,9 @@ def cmd_ingest_markets(settings: Settings, args) -> int:
     # backfill) must not, or a later incremental run would skip the time before it.
     explicit_start = _parse_cli_ts(args.start)
     incremental = explicit_start is None
-    with db.connect(settings) as conn:
-        db.ensure_schema(conn, settings)
-        start, end = resolve_window(explicit_start, _parse_cli_ts(args.end), db.markets_watermark(conn), settings)
+    with open_store(settings) as store:
+        store.ensure_schema()
+        start, end = resolve_window(explicit_start, _parse_cli_ts(args.end), store.markets_watermark(), settings)
         log.info("Ingesting markets closed in [%s, %s)", start.isoformat(), end.isoformat())
         try:
             markets = list(
@@ -62,15 +63,15 @@ def cmd_ingest_markets(settings: Settings, args) -> int:
                     session, settings.gamma_base_url, start, end, settings.min_volume_usd, settings.min_days_open
                 )
             )
-            loaded = db.upsert_markets(conn, markets, settings.run_id) if markets else 0
+            loaded = store.save_markets(markets) if markets else 0
         except Exception as exc:
-            db.log_run(conn, run_id=settings.run_id, step="markets", status="failed", started_at=started,
-                       window_start=start, window_end=end, incremental=incremental, message=str(exc)[:1000])
+            store.log_run(step="markets", status="failed", started_at=started,
+                          window_start=start, window_end=end, incremental=incremental, message=str(exc)[:1000])
             raise
-        db.log_run(conn, run_id=settings.run_id, step="markets", status="success", started_at=started,
-                   window_start=start, window_end=end, incremental=incremental,
-                   fetched=len(markets), loaded=loaded)
-    log.info("Loaded %d market(s) into raw.markets", loaded)
+        store.log_run(step="markets", status="success", started_at=started,
+                      window_start=start, window_end=end, incremental=incremental,
+                      fetched=len(markets), loaded=loaded)
+    log.info("Loaded %d market(s) into raw.markets (%s)", loaded, settings.storage_backend)
     return 0
 
 
@@ -81,9 +82,9 @@ def cmd_ingest_prices(settings: Settings, args) -> int:
     if start is not None:
         end = end or datetime.now(timezone.utc)
 
-    with db.connect(settings) as conn:
-        db.ensure_schema(conn, settings)
-        todo = db.markets_needing_prices(conn, start, end, settings.max_empty_history_attempts)
+    with open_store(settings) as store:
+        store.ensure_schema()
+        todo = store.markets_needing_prices(start, end, settings.max_empty_history_attempts)
         if args.limit:
             todo = todo[: args.limit]
         log.info("Fetching price history for %d market(s)", len(todo))
@@ -97,7 +98,7 @@ def cmd_ingest_prices(settings: Settings, args) -> int:
             for i, future in enumerate(as_completed(futures), start=1):
                 market_id, token_id = futures[future]
                 try:
-                    db.save_price_history(conn, market_id, token_id, future.result(), settings.run_id)
+                    store.save_price_history(market_id, token_id, future.result())
                     loaded += 1
                 except Exception as exc:  # one bad market must not block the batch
                     failed += 1
@@ -106,14 +107,10 @@ def cmd_ingest_prices(settings: Settings, args) -> int:
                     log.info("Progress: %d/%d", i, len(todo))
 
         status = "success" if failed == 0 else ("failed" if loaded == 0 else "partial")
-        db.log_run(conn, run_id=settings.run_id, step="prices", status=status, started_at=started,
-                   window_start=start, window_end=end, fetched=len(todo), loaded=loaded, failed=failed)
+        store.log_run(step="prices", status=status, started_at=started,
+                      window_start=start, window_end=end, fetched=len(todo), loaded=loaded, failed=failed)
     log.info("Price history: %d loaded, %d failed", loaded, failed)
     return 1 if failed and not loaded else 0
-
-
-class _DQFailed(Exception):
-    pass
 
 
 def _report_dq(results: list[tuple[str, str, int]]) -> list[str]:
@@ -125,31 +122,26 @@ def _report_dq(results: list[tuple[str, str, int]]) -> list[str]:
 
 def cmd_transform(settings: Settings, _args) -> int:
     started = datetime.now(timezone.utc)
-    with db.connect(settings) as conn:
-        db.ensure_schema(conn, settings)
-        try:
-            with conn.transaction():
-                db.run_sql_files(conn, settings.sql_dir, db.TRANSFORM_FILES)
-                errors = _report_dq(db.dq_results(conn))
-                if errors:
-                    raise _DQFailed(", ".join(errors))
-                rows = conn.execute("select count(*) from marts.fct_market_snapshot").fetchone()[0]
-        except _DQFailed as exc:
-            log.error("Data-quality checks failed (%s); the marts were not changed", exc)
-            db.log_run(conn, run_id=settings.run_id, step="transform", status="failed", started_at=started,
-                       message=f"dq failed: {exc}"[:1000])
+    with open_store(settings) as store:
+        store.ensure_schema()
+        results, rows = store.transform()
+        errors = _report_dq(results)
+        if rows is None:
+            log.error("Data-quality checks failed (%s); the marts were not changed", ", ".join(errors))
+            store.log_run(step="transform", status="failed", started_at=started,
+                          message=f"dq failed: {', '.join(errors)}"[:1000])
             return 1
-        db.log_run(conn, run_id=settings.run_id, step="transform", status="success", started_at=started, loaded=rows)
+        store.log_run(step="transform", status="success", started_at=started, loaded=rows)
     log.info("marts.fct_market_snapshot rebuilt with %d row(s)", rows)
     return 0
 
 
 def cmd_dq_check(settings: Settings, _args) -> int:
     started = datetime.now(timezone.utc)
-    with db.connect(settings) as conn:
-        errors = _report_dq(db.dq_results(conn))
-        db.log_run(conn, run_id=settings.run_id, step="dq_check", status="failed" if errors else "success",
-                   started_at=started, failed=len(errors), message=", ".join(errors) or None)
+    with open_store(settings) as store:
+        errors = _report_dq(store.dq_results())
+        store.log_run(step="dq_check", status="failed" if errors else "success",
+                      started_at=started, failed=len(errors), message=", ".join(errors) or None)
     return 1 if errors else 0
 
 
@@ -158,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("init-db", help="create schemas, raw tables and staging views").set_defaults(func=cmd_init_db)
+    sub.add_parser("init-db", help="create schemas, raw tables and staging views (Postgres or GCS/BigQuery)").set_defaults(func=cmd_init_db)
 
     p = sub.add_parser("ingest-markets", help="load closed markets into raw.markets")
     p.add_argument("--start", default="", help="window start (ISO, inclusive); empty = incremental from watermark")
