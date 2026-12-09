@@ -6,3 +6,11 @@ data/
 .idea/
 ilias-export/
 CHECKLIST.md
+# Terraform: state and real variables stay local (the provider lock file is committed)
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/terraform.tfvars
+# GCP credentials
+*.json.key
+secrets/
