@@ -24,6 +24,10 @@ class Settings:
     gcp_project: str = field(default_factory=lambda: _env("GCP_PROJECT", ""))
     gcs_bucket: str = field(default_factory=lambda: _env("GCS_BUCKET", ""))
     bq_location: str = field(default_factory=lambda: _env("BQ_LOCATION", "europe-west6"))
+    # Cost guard: BigQuery refuses (and does not bill) any query that would bill more than this.
+    # One query reads at most the whole lake (~83 MB after the 30-day backfill), so 10 GiB leaves
+    # room for years of data but stops a runaway query (~USD 0.06 at on-demand prices).
+    bq_max_bytes_billed: int = field(default_factory=lambda: int(_env("BQ_MAX_BYTES_BILLED", str(10 * 1024**3))))
 
     gamma_base_url: str = field(default_factory=lambda: _env("GAMMA_BASE_URL", "https://gamma-api.polymarket.com"))
     clob_base_url: str = field(default_factory=lambda: _env("CLOB_BASE_URL", "https://clob.polymarket.com"))

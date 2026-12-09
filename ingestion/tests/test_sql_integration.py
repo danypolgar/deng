@@ -309,3 +309,35 @@ def test_failing_dq_check_keeps_the_published_marts(conn, settings):
         conn.execute("delete from raw.price_history where market_id = %s", (mid,))
         conn.execute("delete from raw.markets where market_id = %s", (mid,))
     assert cli.cmd_transform(settings, None) == 0
+
+
+def test_snapshot_row_count_drop_is_not_published(conn, settings):
+    # Pretend the last publish had 100 rows: the rebuild (5 rows) is a > 20 % drop.
+    published = q(conn, "select market_id, horizon_days from marts.fct_market_snapshot order by 1, 2")
+    db.log_run(conn, run_id="t", step="transform", status="success",
+               started_at=datetime.now(UTC), loaded=100)
+    try:
+        assert cli.cmd_transform(settings, None) == 1
+        assert q(conn, "select market_id, horizon_days from marts.fct_market_snapshot order by 1, 2") == published
+        assert q(conn, "select message from raw.ingestion_log where step = 'transform' "
+                       "order by log_id desc limit 1") == [("dq failed: snapshot_row_count_drop_over_20pct",)]
+    finally:
+        conn.execute("delete from raw.ingestion_log where run_id = 't' and step = 'transform'")
+    assert cli.cmd_transform(settings, None) == 0
+
+
+def dq(conn, check):
+    return q(conn, "select severity, failing_rows from marts.dq_results where check_name = %s", check)[0]
+
+
+def test_freshness_warns_on_old_data_only(conn):
+    # The fixtures closed on 2026-10-01: stale, reported as a warning with the age in hours.
+    severity, age_hours = dq(conn, "freshness_newest_market_older_than_48h")
+    assert severity == "warn" and age_hours > 48
+    now = datetime.now(UTC)
+    db.upsert_markets(conn, [market("ok_fresh", start=now - timedelta(days=60), close=now - timedelta(hours=1))],
+                      "test")
+    try:
+        assert dq(conn, "freshness_newest_market_older_than_48h") == ("warn", 0)
+    finally:
+        conn.execute("delete from raw.markets where market_id = 'ok_fresh'")

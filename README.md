@@ -8,7 +8,7 @@ An end-to-end batch data pipeline that ingests resolved Polymarket prediction ma
 
 **Reviewers:** for the **final (cloud) pipeline**, do [10.1–10.2](#101-prerequisites) and then [10.11 Run the production pipeline on Google Cloud](#1011-run-the-production-pipeline-on-google-cloud). It needs Docker, Terraform, the gcloud CLI and a GCP project with billing. The local midterm pipeline ([10.3](#103-run-the-pipeline)) needs only Docker.
 
-**Contents:** [1. Use case](#1-problem-and-use-case) · [2. Data source](#2-data-source) · [3. Scope](#3-scope) · [4. Architecture v0.1](#4-architecture-v01-initial-plan) · [5. Architecture v0.2](#5-architecture-v02-midterm) · [6. Architecture v1.0 (final)](#6-architecture-v10-final) · [7. Data model](#7-data-model) · [8. Plan](#8-project-plan--backlog) · [9. Challenges](#9-anticipated-challenges) · [10. Setup and verification](#10-setup-and-verification) · [11. Repository](#11-repository-structure) · [12. Limitations](#12-known-limitations)
+**Contents:** [1. Use case](#1-problem-and-use-case) · [2. Data source](#2-data-source) · [3. Scope](#3-scope) · [4. Architecture v0.1](#4-architecture-v01-initial-plan) · [5. Architecture v0.2](#5-architecture-v02-midterm) · [6. Architecture v1.0 (final)](#6-architecture-v10-final) · [7. Data model](#7-data-model) ([results](#results-backfill-of-2026-12-09)) · [8. Plan](#8-project-plan--backlog) · [9. Challenges](#9-anticipated-challenges) · [10. Setup and verification](#10-setup-and-verification) · [11. Repository](#11-repository-structure) · [12. Limitations](#12-known-limitations)
 
 ---
 
@@ -239,6 +239,20 @@ Source: [`docs/architecture-v1.0.mmd`](docs/architecture-v1.0.mmd). GitHub rende
 3. `transform` runs in BigQuery. It **writes** each curated table as a candidate (`staging.candidate_*`) from its build view (`staging.build_*`) and **audits** the candidates with the data-quality checks. If every error-level check passes, it **publishes** all three tables to `marts` in **one multi-statement transaction**. Otherwise `marts` is not touched, the candidates stay in `staging` for inspection, and the task fails.
 4. `dq_check` runs the same checks on the published tables (`marts.dq_results`).
 
+**Data-quality checks.** 17 checks in [BigQuery](transformations/sql/bigquery/40_dq_checks.sql); the local [PostgreSQL](transformations/sql/40_dq_checks.sql) path has 12 (it does not build `dim_market` and `fct_price_daily`). The volume and freshness checks exist in both. The `error` checks block publishing; the `warn` checks are only reported.
+
+| Kind | Checks | Severity |
+|---|---|---|
+| Correctness | grain unique, probability in [0, 1], outcome 0/1, no look-ahead, allowed horizons, every snapshot market in `dim_market`, single settings row | error |
+| **Volume** | `snapshot_row_count_drop_over_20pct`: the rebuilt snapshot has more than 20 % fewer rows than the last successful publish (from `raw.ingestion_log`). The marts are rebuilt from the whole append-only lake, so they should only grow. A sharp drop means lost input or broken parsing, and must not overwrite the good marts. | error |
+| **Freshness** | `freshness_newest_market_older_than_48h`: the newest closed market is older than 48 h (`failing_rows` = its age in hours). With the daily schedule this means the schedule or the ingestion stopped. The data is still correct, so it does not block publishing. | warn |
+| Completeness | in-scope markets without a price history, with an empty one, or without any snapshot | warn |
+
+**Work that is repeated on purpose.**
+- **`dq_check` repeats the checks of `transform`.** In the flow it finds nothing new: the published tables are an exact copy of the candidates checked a second earlier, and the volume check compares the publish with itself. It stays because it verifies the result of the publish step, records its own row in `raw.ingestion_log`, and is the command for an audit at any other time (`python -m polymarket_pipeline dq-check`, e.g. after a manual change to `marts`). Cost: ~5 s.
+- **Every step runs the schema setup (`ensure_schema`) first**: `ingest_markets`, `ingest_prices` and `transform`, ~13 s each in BigQuery. This makes each step runnable on its own (a manual `docker compose run` needs no prior `init-db`) and keeps `staging.scope_settings` equal to `.env`. All statements are idempotent (`IF NOT EXISTS`, `CREATE OR REPLACE`).
+- **Cost guard:** every BigQuery job runs with `maximum_bytes_billed` = 10 GiB (`BQ_MAX_BYTES_BILLED`, [`config.py`](ingestion/polymarket_pipeline/config.py)). BigQuery refuses, and does not bill, a query above it. Today a query reads at most ~83 MB.
+
 The API responses go from the task container straight to GCS, with no local file in between. The pipeline still needs the API (Gamma, CLOB) and GCP to be reachable.
 
 ### Changes since v0.2
@@ -253,6 +267,7 @@ The API responses go from the task container straight to GCS, with no local file
 | Incremental marts | v0.2 note: "BigQuery will use `MERGE`" | **Full rebuild** on every run (~30 s) | 1,039 markets and 3,057 snapshot rows. `MERGE` would add complexity and gain nothing. A full rebuild also applies a rule change (e.g. a new tag mapping) to all history at once. |
 | Data model | `fct_market_snapshot` + summary | + **`dim_market`** (dimension) and **`fct_price_daily`** (fact). `dim_event` from v0.1 **dropped** | `event_id` and `event_title` are attributes of the market, and no analysis groups by event attributes. A separate event dimension would hold two columns. |
 | Security | DB passwords in `.env` | GCP access through a **service account with least privilege** (objects in one bucket, data editor on three datasets, job user). **No key file:** operators impersonate it with short-lived tokens. | A leaked file gives no long-lived access, and no secret is committed or put into the image. |
+| Data quality | 10 checks on the snapshot (correctness, completeness) | **17 checks**: also `dim_market` and `fct_price_daily`, plus a **volume** check (blocks publishing) and a **freshness** check (warning) | The correctness checks could not notice that data stopped arriving or that half of it disappeared. |
 | Schedule | local flow, daily | the **GCP flow** is scheduled daily at 02:00 UTC. The local flow runs only manually (schedule `disabled`). | Only one production schedule calls the API. |
 
 ### Infrastructure (Terraform)
@@ -309,6 +324,53 @@ select f.prob_bucket, count(*) n, avg(f.implied_prob) priced, avg(f.outcome) hap
 **Monthly, not daily** partitions: one day holds only ~30–100 in-scope markets (snapshot) or a few thousand prices, so daily partitions would be tiny and close to BigQuery's partition limit after a few years of backfill. Monthly partitions still prune by period. Honest note: at the current size (3,057 snapshot rows, 108,058 daily prices) pruning saves almost nothing. The layout is chosen for a 12-month-plus backfill, which `LOOKBACK_DAYS` allows. The resulting partitions can be checked with query 8 in [10.11](#1011-run-the-production-pipeline-on-google-cloud).
 
 The local PostgreSQL path ([`transformations/sql/`](transformations/sql/)) builds the same `raw` → `staging` → `fct_market_snapshot` → `mart_calibration_summary` chain. It does not build `dim_market` and `fct_price_daily`: those exist only in production. For the same window, both paths give the same snapshot rows (checked on 2026-12-09: 36 of 36 rows identical).
+
+
+### Results (backfill of 2026-12-09)
+
+What the data product answers today: 1,039 in-scope markets that closed between 2026-11-09 and 2026-12-09, 3,057 snapshots. **Calibration error** below is the market-weighted mean |calibration gap| over the 10 probability buckets (lower = better calibrated). It is computed from `marts.mart_calibration_summary` with the query below the tables. The Brier score mixes calibration with how uncertain the markets are, so it is shown only as a second measure.
+
+**Does calibration improve as close approaches? Yes, clearly.**
+
+| Horizon | Snapshots | Calibration error | Brier score |
+|---|---|---|---|
+| 30 days | 979 | 0.075 | 0.177 |
+| 7 days | 1,039 | 0.042 | 0.072 |
+| 1 day | 1,039 | 0.033 | 0.047 |
+
+(30 days has fewer rows: markets without a price within 3 days before the horizon get no snapshot.)
+
+**Are politics markets better calibrated than crypto markets? Yes, at every horizon.**
+
+| Category | Markets | Calibration error 30 d / 7 d / 1 d |
+|---|---|---|
+| politics | 720 | 0.059 / 0.030 / 0.024 |
+| economics | 216 | 0.091 / 0.051 / 0.042 |
+| crypto | 103 | 0.563 / 0.213 / 0.158 |
+
+Crypto is far worse, but it is also the smallest group, and its markets are not independent: the 57 crypto snapshots at 30 days come from only 26 events, mostly threshold ladders such as "What price will Bitcoin hit in 2026?" (6 markets, all Yes) or "Extended FDV above ___ one day after launch?" (7 markets). One price move resolves a whole ladder at once. 70 % of these snapshots resolved Yes against a mean price of 29 %.
+
+**Are low-probability outcomes overpriced (favourite-longshot bias)? No, not in this month.**
+
+| Horizon | Priced < 10 %: markets · mean price → happened | Priced ≥ 90 %: markets · mean price → happened |
+|---|---|---|
+| 30 days | 314 · 2.9 % → 7.0 % | 43 · 94.3 % → 90.7 % |
+| 7 days | 576 · 1.9 % → 2.6 % | 159 · 96.6 % → 99.4 % |
+| 1 day | 614 · 1.2 % → 1.1 % | 207 · 97.4 % → 99.5 % |
+
+Longshots 30 days out happened *more* often than priced (22 events where the prices implied ~9), the opposite of the classic bias. From 7 days on, both ends are close to calibrated. The largest gaps are in the middle at 7 days: the 0.5 bucket priced 55 % and happened 85 % (33 markets). Overall, Yes outcomes were slightly underpriced (mean price 0.29–0.30, Yes rate 0.33–0.34).
+
+**Is calibration better for high-volume markets? Not in this data.** Split at the median volume (USD 23,434), high-volume markets have a *higher* Brier score at every horizon (7 days: 0.086 vs. 0.059). Part of this is that high-volume markets are more often genuinely uncertain, but even among markets priced 0.2–0.8 at 7 days, high volume is worse (0.27 vs. 0.20, ~100 markets each). We found no evidence that more trading money means better calibration.
+
+**How far these results go.** One month, one platform, ~1,000 markets. A bucket with 30–50 markets has a standard error of ±7–9 percentage points on its observed frequency, so single-bucket gaps below ~15 points are not significant. Markets of the same event are correlated. The numbers change with every daily run. The pipeline answers the questions; a longer `LOOKBACK_DAYS` backfill is what would make the answers robust.
+
+```sql
+-- Calibration error per category and horizon (category = 'all' for the pooled rows).
+select category, horizon_days, sum(market_count) as markets,
+       round(sum(market_count * abs(calibration_gap)) / sum(market_count), 3) as calibration_error
+  from marts.mart_calibration_summary
+ group by 1, 2 order by 1, 2 desc;
+```
 
 ---
 
@@ -482,11 +544,11 @@ The numbers change with the day of the backfill.
    ```bash
    docker compose run --rm test
    ```
-   **Result:** `35 passed`. 20 are unit tests (4 of them check the BigQuery SQL offline: same tag map as PostgreSQL, every placeholder filled in, every curated table has a build view and a published table). 15 are SQL integration tests: they make a temporary database, load fixture markets with known correct results, run the real SQL files and delete the database after the test.
+   **Result:** `37 passed`. 20 are unit tests (4 of them check the BigQuery SQL offline: same tag map as PostgreSQL, every placeholder filled in, every curated table has a build view and a published table). 17 are SQL integration tests: they make a temporary database, load fixture markets with known correct results, run the real SQL files and delete the database after the test.
 
 > **Note:** The `test` service uses the `test` stage of the Dockerfile (runtime image + pytest + tests). `docker compose up` does not start it.
 
-> **Note:** The SQL integration tests check the scope rules, the no-look-ahead rule, the 3-day staleness limit, the buckets, the DQ checks, that a failing DQ check does not change the published marts, idempotency, the retry of empty histories and the watermark. If you change one of these rules, a test fails. GitHub Actions runs all tests on each push (see the CI badge at the top).
+> **Note:** The SQL integration tests check the scope rules, the no-look-ahead rule, the 3-day staleness limit, the buckets, the DQ checks, that a failing DQ check does not change the published marts, that a row-count drop of more than 20 % is not published, the freshness warning, idempotency, the retry of empty histories and the watermark. If you change one of these rules, a test fails. GitHub Actions runs all tests on each push (see the CI badge at the top).
 
 > **Note:** You can also run the tests locally with Python 3.12:
 > `pip install -r ingestion/requirements-dev.txt && cd ingestion && python -m pytest`
@@ -610,7 +672,7 @@ select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTIT
  where table_name like 'fct%' order by 1, 2;
 ```
 
-*Reference values, 2026-12-09:* query 2 gives 8,727 markets, 1,039 in scope, 1,039 `dim_market` rows. Query 5 gives 3,057 = 3,057. Query 6 shows 12 `error` and 3 `warn` checks, all with 0 failing rows.
+*Reference values, 2026-12-09:* query 2 gives 8,727 markets, 1,039 in scope, 1,039 `dim_market` rows. Query 5 gives 3,057 = 3,057. Query 6 shows 13 `error` and 4 `warn` checks, all with 0 failing rows. If the newest market is older than 48 h (no run for 2 days), `freshness_newest_market_older_than_48h` shows its age in hours: run the flow once.
 
 12. Optional: run the steps without Kestra, with the same image:
     ```bash
@@ -708,12 +770,35 @@ select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTIT
 - **Gamma query timeout:** Gamma stops each query after ~2 s and answers HTTP 500. Paging newest-first by `closedTime`, it cannot get further back than ~38,000 closed markets (all volumes), which since late October 2026 is a bit less than 30 days. `gamma.py` then reads the rest of the window in 7-day `endDate` slices (from 1 year before to 2 years after the gap) and keeps the markets whose `closedTime` falls in it. A slice that also times out is read in `endDate` order. The `WARNING Gamma closedTime paging stopped at …` line in the `ingest_markets` log is expected. Markets without an `endDate` (~0.4%) cannot be found by the fallback, so they are missing from the oldest part of the backfill.
 - **Corrections after close:** incremental runs read markets by close time. A market that is changed after it closed (e.g. a disputed resolution) is only picked up by an explicit rerun of its window.
 - **Empty price histories:** an in-scope market whose CLOB history is empty is fetched again by the next runs, at most 3 times in total. After that it stays empty and the `in_scope_market_with_empty_price_history` warning reports it.
+- **Volume check and intentional rule changes:** `snapshot_row_count_drop_over_20pct` compares with the last successful publish. A deliberate rule change that removes more than 20 % of the snapshot rows (e.g. a stricter `MIN_VOLUME_USD`) is blocked like a real data loss. There is no override switch: after checking the candidates, the operator logs the new count as a successful `transform` row in `raw.ingestion_log`, or lowers the threshold in the SQL. The check also cannot catch a slow decline below 20 % per run.
+- **Freshness depends on the schedule:** the 48 h threshold assumes the daily run. A manual backfill of an old window does not make the data fresh, and a day without any closed market would also warn (has not happened: ~290 markets close per day, 8,727 in the 30-day backfill).
 - **Full rebuild of the marts** on every run: ~1 s in PostgreSQL and ~35 s in BigQuery (mostly job overhead). We kept the full rebuild in BigQuery instead of the `MERGE` planned in v0.1 (see [section 6](#changes-since-v02)). It must be revisited at about 100× the data.
 - **Append-only lake without compaction:** every run adds objects (one per market fetch), and BigQuery reads all of them through the external tables (~83 MB, ~1,000 objects after the backfill). That is fine at this size. For years of data we would load the lake into native, partitioned raw tables and compact old objects. Do **not** add an age-based delete rule to the bucket: staging keeps the latest record of every market, so deleting old objects would silently drop markets.
 - **Kestra runs locally:** the production data path runs entirely through GCP, but the orchestrator is still the Docker Compose Kestra on the developer's computer. The daily schedule runs only while that computer runs. A hosted Kestra (or Cloud Run jobs plus Cloud Scheduler) is out of scope.
 - **Credentials from a user login:** the pipeline impersonates the service account with the operator's login (no key file). If that login is revoked or expires, the pipeline stops until step 6 of [10.11](#1011-run-the-production-pipeline-on-google-cloud) is repeated. An unattended deployment would run on GCP with an attached service account (no file at all).
 - **Credentials file on Linux:** task containers run as uid 10001. On macOS (Docker Desktop) the mounted file is readable. On Linux, a file with mode 600 is not, so it needs mode 644 in a private directory.
 - **Schema changes of a published table:** publishing replaces the rows of the existing `marts` tables (`DELETE` + `INSERT`), because BigQuery cannot run DDL inside a transaction. If a build view gets a new column, delete the `marts` table once (`bq rm`). The next `init-db` creates it again with the new schema.
+- **Staging views are evaluated again for every use:** `staging.stg_markets` (JSON parsing and dedup over the whole lake) is a view, so each build view and five of the checks read the lake again: ~10 scans per `transform`, most of its ~35 s. Free at 83 MB; at scale it would be materialised once per run.
+- **Terraform state is local:** `terraform.tfstate` is on the computer that ran `apply` (git-ignored). The other team member cannot change the infrastructure. A team setup keeps it in a GCS backend bucket, which has to be created before Terraform can use it.
+- **No alerting:** a failed run is visible only in the Kestra UI and in `raw.ingestion_log`. Nobody is notified, and the freshness warning only appears when the next run happens.
+- **No spending limit on the project:** the 10 GiB per-query cap limits a single query, not the monthly total. A billing budget alert needs the billing account and is not part of the Terraform code.
 - **Two SQL dialects:** the PostgreSQL and BigQuery SQL implement the same rules twice. A unit test keeps the tag map the same in both, and a comparison on 2026-12-09 gave identical snapshot rows (36 of 36) for the same window, but a rule change must be made in both files. Prices are `numeric` in PostgreSQL and `FLOAT64` in BigQuery.
 - **Local security setup (development stack):** Kestra runs as root to use the Docker socket, which gives it control over the host's Docker. Database passwords reach the task containers as Kestra environment variables, and the Kestra login is a basic-auth user from `.env`. This is acceptable for a local development setup, not for production (see [Docker setup](#docker-setup) for what we hardened).
 - **Kestra 2.0 syntax:** flow-level `pluginDefaults` and YAML anchors are not supported, so the shared task settings are repeated in each of the four tasks of each flow.
+
+### Possible improvements
+
+Ordered by what we would do first if the project continued.
+
+| Improvement | Solves | Effort |
+|---|---|---|
+| Longer backfill (`LOOKBACK_DAYS=365`) and confidence intervals in `mart_calibration_summary` | Results that are statistically robust (see [Results](#results-backfill-of-2026-12-09)) | Low: a setting and a column, ~1 h backfill |
+| Failure notification (Kestra `errors` handler → e-mail or Slack, secret in Kestra's secret store) | Silent failures of the daily run | Low |
+| Terraform state in a GCS backend, budget alert in Terraform | Team access to the infrastructure, monthly cost limit | Low |
+| Automated BigQuery test in CI (fixtures into a test dataset, compare with the PostgreSQL results) | The BigQuery SQL is today checked only offline and by one manual comparison | Medium: needs GCP credentials in CI (workload identity federation) |
+| Materialise `stg_markets` once per run; load the lake into native partitioned raw tables and compact old objects | Repeated lake scans, growing cost of external tables | Medium |
+| Cloud Run job + Cloud Scheduler (or a hosted Kestra) with an attached service account | Dependency on a developer computer and a user login | Medium |
+| Incremental `MERGE` into the marts | Full rebuild time at ~100× the data | Medium |
+| Intraday prices, other platforms (e.g. Kalshi) | Single platform, daily resolution | High |
+
+Not planned: **streaming** (e.g. Kafka). Calibration needs resolved markets; a market resolves once, and a daily batch adds at most one day of delay to an analysis that compares months. Streaming would add a broker and state handling for no analytical gain.

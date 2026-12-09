@@ -32,6 +32,24 @@ UNION ALL
 -- stg_markets cross-joins the single settings row; without it every market silently disappears.
 SELECT 'scope_settings_single_row', 'error', ABS(COUNT(*) - 1) FROM `${project}.staging.scope_settings`
 UNION ALL
+-- Volume: the marts are rebuilt from the whole append-only lake, so they should only grow.
+-- A drop of more than 20 % against the last successful publish means lost input or broken
+-- parsing; the candidates are then not published. failing_rows = rows missing against that
+-- publish. Only meaningful in `transform`: during `dq-check` the last publish is the current one.
+SELECT 'snapshot_row_count_drop_over_20pct', 'error', IF(cur < 0.8 * prev, prev - cur, 0)
+  FROM (SELECT (SELECT COUNT(*) FROM ${fct}) AS cur,
+               (SELECT records_loaded FROM `${project}.raw.ingestion_log`
+                 WHERE step = 'transform' AND status = 'success'
+                 ORDER BY finished_at DESC LIMIT 1) AS prev)
+UNION ALL
+-- Freshness: with a daily schedule the newest closed market is less than 48 h old. Older means
+-- the schedule or the ingestion stopped. Reported only (the data itself is correct).
+-- failing_rows = age of the newest market in hours.
+SELECT 'freshness_newest_market_older_than_48h', 'warn',
+       IFNULL(IF(MAX(closed_time) < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 48 HOUR),
+                 TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), MAX(closed_time), HOUR), 0), 0)
+  FROM `${project}.staging.stg_markets`
+UNION ALL
 SELECT 'in_scope_market_without_price_history', 'warn', COUNTIF(f.market_id IS NULL)
   FROM `${project}.staging.stg_markets` m
   LEFT JOIN `${project}.staging.stg_price_fetches` f USING (market_id)
