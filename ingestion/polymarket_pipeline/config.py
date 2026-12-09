@@ -31,8 +31,11 @@ class Settings:
 
     gamma_base_url: str = field(default_factory=lambda: _env("GAMMA_BASE_URL", "https://gamma-api.polymarket.com"))
     clob_base_url: str = field(default_factory=lambda: _env("CLOB_BASE_URL", "https://clob.polymarket.com"))
+    # Minimum gap between two API requests, shared by all workers. Measured 2026-12-09: 0.05 gives
+    # ~13 req/s on CLOB (0 errors; 49 req/s unthrottled also gave no 429). Polymarket documents
+    # 15,000 requests / 10 s globally; 0.05 stays far below that.
     request_interval_seconds: float = field(
-        default_factory=lambda: float(_env("REQUEST_INTERVAL_SECONDS", "0.15"))
+        default_factory=lambda: float(_env("REQUEST_INTERVAL_SECONDS", "0.05"))
     )
     clob_workers: int = field(default_factory=lambda: int(_env("CLOB_WORKERS", "4")))
 

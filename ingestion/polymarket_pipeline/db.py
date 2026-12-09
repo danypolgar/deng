@@ -97,23 +97,23 @@ def markets_needing_prices(
     return conn.execute(query, params).fetchall()
 
 
+# CLOB sometimes answers an empty history with HTTP 200. A refetch (e.g. a rerun of a window)
+# must never replace a non-empty history with an empty one; the attempt is still counted.
+_KEEP_OLD_HISTORY = "excluded.point_count = 0 and raw.price_history.point_count > 0"
+_PRICE_HISTORY_UPSERT = f"""
+    insert into raw.price_history (market_id, token_id, payload, point_count, run_id, ingested_at, fetch_attempts)
+    values (%s, %s, %s, %s, %s, now(), 1)
+    on conflict (market_id) do update
+       set {", ".join(f"{c} = case when {_KEEP_OLD_HISTORY} then raw.price_history.{c} else excluded.{c} end"
+                     for c in ("token_id", "payload", "point_count", "run_id", "ingested_at"))},
+           fetch_attempts = raw.price_history.fetch_attempts + 1
+"""
+
+
 def save_price_history(conn: psycopg.Connection, market_id: str, token_id: str, payload: dict, run_id: str) -> None:
     points = len(payload.get("history") or [])
     with conn.transaction():
-        conn.execute(
-            """
-            insert into raw.price_history (market_id, token_id, payload, point_count, run_id, ingested_at, fetch_attempts)
-            values (%s, %s, %s, %s, %s, now(), 1)
-            on conflict (market_id) do update
-               set token_id       = excluded.token_id,
-                   payload        = excluded.payload,
-                   point_count    = excluded.point_count,
-                   run_id         = excluded.run_id,
-                   ingested_at    = excluded.ingested_at,
-                   fetch_attempts = raw.price_history.fetch_attempts + 1
-            """,
-            (market_id, token_id, Jsonb(payload), points, run_id),
-        )
+        conn.execute(_PRICE_HISTORY_UPSERT, (market_id, token_id, Jsonb(payload), points, run_id))
 
 
 def dq_results(conn: psycopg.Connection) -> list[tuple[str, str, int]]:

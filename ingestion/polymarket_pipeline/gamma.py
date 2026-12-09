@@ -20,6 +20,12 @@ END_DATE_BEFORE_GAP = timedelta(days=365)
 END_DATE_AFTER_GAP = timedelta(days=730)
 
 
+class PagingEndedEarly(requests.RequestException):
+    """The newest-first listing ended (HTTP 200, no next cursor or an empty page) before it
+    reached a market older than the window start. Polymarket has years of closed markets, so
+    this means a truncated answer, not the end of the data."""
+
+
 def parse_ts(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -47,9 +53,12 @@ def _pages(session: ThrottledSession, base_url: str, params: dict) -> Iterator[l
 
 
 def _newest_first(
-    session: ThrottledSession, base_url: str, params: dict, start: datetime, end: datetime
+    session: ThrottledSession, base_url: str, params: dict, start: datetime, end: datetime,
+    require_older: bool = False,
 ) -> Iterator[tuple[dict, datetime]]:
-    """(market, closedTime) for start <= closedTime < end, paging by closedTime descending."""
+    """(market, closedTime) for start <= closedTime < end, paging by closedTime descending.
+    require_older: the listing must reach a market closed before `start`, else PagingEndedEarly
+    (only for the unfiltered main pass; an endDate slice may legitimately end earlier)."""
     for markets in _pages(session, base_url, dict(params, order="closedTime", ascending="false")):
         reached_older = False
         for market in markets:
@@ -62,6 +71,8 @@ def _newest_first(
             yield market, closed_time
         if reached_older:
             return
+    if require_older:
+        raise PagingEndedEarly(f"listing ended before reaching {start.isoformat()}")
 
 
 def _by_end_date(
@@ -108,7 +119,8 @@ def iter_closed_markets(
     seen: set[str] = set()
     covered_from = window_end  # the newest-first pass has every market closed in [covered_from, window_end)
     try:
-        for market, closed_time in _newest_first(session, base_url, params, window_start, window_end):
+        for market, closed_time in _newest_first(session, base_url, params, window_start, window_end,
+                                                 require_older=True):
             covered_from = min(covered_from, closed_time)
             seen.add(str(market["id"]))
             yield market

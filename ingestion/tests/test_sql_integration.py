@@ -259,6 +259,28 @@ def test_empty_history_is_retried_until_limit(conn):
         conn.execute("delete from raw.markets where market_id = %s", (mid,))
 
 
+def test_empty_refetch_keeps_the_good_history(conn, settings):
+    # A rerun gets HTTP 200 with an empty history for a market that already has prices.
+    mid = "ok_refetch"
+    db.upsert_markets(conn, [market(mid)], "test")
+    db.save_price_history(conn, mid, f"yes-{mid}", history((h(7, -timedelta(hours=1)), 0.4)), "run1")
+    try:
+        db.save_price_history(conn, mid, f"yes-{mid}", {"history": []}, "run2")
+        assert q(conn, "select point_count, fetch_attempts, run_id from raw.price_history where market_id = %s",
+                 mid) == [(1, 2, "run1")]
+        db.run_sql_files(conn, settings.sql_dir, db.TRANSFORM_FILES)
+        assert [float(p) for (p,) in q(conn, "select implied_prob from marts.fct_market_snapshot "
+                                             "where market_id = %s", mid)] == [0.4]
+        assert mid not in [m for m, _ in db.markets_needing_prices(conn, None, None)]  # not refetched again
+        # A non-empty refetch still replaces it (e.g. a corrected history).
+        db.save_price_history(conn, mid, f"yes-{mid}", history((h(7, -timedelta(hours=2)), 0.6)), "run3")
+        assert q(conn, "select point_count, run_id from raw.price_history where market_id = %s", mid) == [(1, "run3")]
+    finally:
+        conn.execute("delete from raw.price_history where market_id = %s", (mid,))
+        conn.execute("delete from raw.markets where market_id = %s", (mid,))
+        db.run_sql_files(conn, settings.sql_dir, db.TRANSFORM_FILES)
+
+
 def test_market_without_history_is_fetched(conn):
     mid = "ok_new"
     db.upsert_markets(conn, [market(mid)], "test")

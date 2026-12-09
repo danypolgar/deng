@@ -27,9 +27,11 @@ class FakeGamma:
         self.markets = markets
         self.slow_slices = set(slow_slices)
         self.end_date_order_reads = 0
+        self.slice_reads = 0
 
     def get_json(self, url, params=None):
         rows = self.markets
+        self.slice_reads += "end_date_min" in params
         if "end_date_min" in params:
             lo, hi = gamma.parse_ts(params["end_date_min"]), gamma.parse_ts(params["end_date_max"])
             rows = [m for m in rows if m["endDate"] and lo <= gamma.parse_ts(m["endDate"]) <= hi]
@@ -53,9 +55,30 @@ def run(api):
 
 
 def test_shallow_window_uses_closed_time_paging_only():
-    api = FakeGamma([mk(f"m{i}", END - timedelta(hours=i)) for i in range(1, 251)])
-    assert run(api) == [f"m{i}" for i in range(1, 251)]
-    assert api.end_date_order_reads == 0
+    # 20-day window: paging reaches a market older than the window start before the fake's
+    # timeout depth (CUTOFF), so the listing is complete and no endDate slice is read.
+    start = END - timedelta(days=20)
+    markets = [mk(f"m{i}", END - timedelta(hours=i)) for i in range(1, 251)] + [mk("old", start - timedelta(hours=1))]
+    api = FakeGamma(markets)
+    ids = [m["id"] for m in gamma.iter_closed_markets(api, "https://x", start, END, 10_000, 30)]
+    assert ids == [f"m{i}" for i in range(1, 251)]
+    assert api.slice_reads == 0 and api.end_date_order_reads == 0
+
+
+def test_listing_that_ends_early_is_completed_by_end_date_slices():
+    class Truncated(FakeGamma):
+        # HTTP 200 without next_cursor after the first page: looks like the end of the data.
+        def get_json(self, url, params=None):
+            body = super().get_json(url, params)
+            if "end_date_min" not in params:
+                body["next_cursor"] = None
+            return body
+
+    markets = [mk(f"m{i}", END - timedelta(hours=i)) for i in range(1, 251)] + [mk("old", START - timedelta(hours=1))]
+    api = Truncated(markets)
+    ids = run(api)
+    assert sorted(ids) == sorted(f"m{i}" for i in range(1, 251))   # all 250, not only the first page of 100
+    assert api.slice_reads > 0
 
 
 def test_deep_window_is_completed_by_end_date_slices_without_duplicates():

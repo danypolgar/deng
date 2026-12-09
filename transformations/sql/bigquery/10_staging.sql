@@ -132,13 +132,16 @@ SELECT s.*, s.exclusion_reason IS NULL AS in_scope
 FROM scoped s;
 
 
--- One row per market: its latest price-history fetch, and how often it was fetched.
+-- One row per market: its latest NON-EMPTY price-history fetch (the latest empty one only if
+-- every fetch was empty), and how often it was fetched. CLOB sometimes answers an empty history
+-- with HTTP 200; a rerun must not replace a good history with that.
 CREATE OR REPLACE VIEW `${project}.staging.stg_price_fetches` AS
 SELECT * EXCEPT (rn)
   FROM (
     SELECT market_id, token_id, run_id, fetched_at, point_count, payload,
-           COUNT(*) OVER (PARTITION BY market_id)                               AS fetch_attempts,
-           ROW_NUMBER() OVER (PARTITION BY market_id ORDER BY fetched_at DESC) AS rn
+           COUNT(*) OVER (PARTITION BY market_id) AS fetch_attempts,
+           ROW_NUMBER() OVER (PARTITION BY market_id
+                              ORDER BY point_count > 0 DESC, fetched_at DESC) AS rn
       FROM `${project}.raw.price_history`
      WHERE market_id IS NOT NULL
   )
