@@ -35,7 +35,7 @@ def _ts(value: datetime | None) -> str | None:
 class GcpStore:
     def __init__(self, settings: Settings):
         if not settings.gcp_project or not settings.gcs_bucket:
-            raise SystemExit("STORAGE_BACKEND=gcp needs GCP_PROJECT and GCS_BUCKET (see README 10.11)")
+            raise SystemExit("STORAGE_BACKEND=gcp needs GCP_PROJECT and GCS_BUCKET (see README 7.3)")
         self.settings = settings
         self.project = settings.gcp_project
         self.bq = bigquery.Client(project=self.project, location=settings.bq_location)

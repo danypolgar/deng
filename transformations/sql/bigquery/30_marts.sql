@@ -1,7 +1,7 @@
 -- Published curated tables. Created empty from the build views the first time; the transform
 -- replaces their contents in one transaction after the data-quality checks pass (gcp.py).
 --
--- Partitioning and clustering follow the analyst's queries (README section 7):
+-- Partitioning and clustering follow the analyst's queries (README section 6):
 --  * filters on the close period  -> partition by month of closed_date / price_date
 --    (monthly, not daily: a day holds only ~30-100 markets, daily partitions would be tiny)
 --  * GROUP BY / filter on category and horizon -> cluster by category, horizon_days

@@ -1,5 +1,5 @@
 """Offline checks of the BigQuery SQL (no GCP needed). The BigQuery SQL itself runs against
-a real project in the end-to-end verification (README 10.11)."""
+a real project in the end-to-end verification (README 7.3)."""
 
 import re
 from pathlib import Path
