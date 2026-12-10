@@ -12,8 +12,10 @@ SELECT 'snapshot_implied_prob_in_0_1', 'error', COUNTIF(implied_prob IS NULL OR 
 UNION ALL
 SELECT 'snapshot_outcome_is_0_or_1', 'error', COUNTIF(outcome NOT IN (0, 1) OR outcome IS NULL) FROM ${fct}
 UNION ALL
-SELECT 'snapshot_no_lookahead', 'error', COUNTIF(price_ts IS NULL OR horizon_ts IS NULL OR price_ts >= horizon_ts
-                                                 OR horizon_ts >= closed_time) FROM ${fct}
+-- The price lies before the horizon, the horizon before decision_time, decision_time not after the close.
+SELECT 'snapshot_no_lookahead', 'error', COUNTIF(price_ts IS NULL OR horizon_ts IS NULL OR decision_time IS NULL
+                                                 OR price_ts >= horizon_ts OR horizon_ts >= decision_time
+                                                 OR decision_time > closed_time) FROM ${fct}
 UNION ALL
 SELECT 'snapshot_horizon_in_allowed_set', 'error', COUNTIF(horizon_days NOT IN (30, 7, 1)) FROM ${fct}
 UNION ALL

@@ -1,11 +1,12 @@
 -- BigQuery raw layer. ${project} and ${bucket} are filled in by the pipeline (gcp.py).
 -- Applied by every pipeline command; every statement is idempotent.
 --
--- The lake (GCS) is the system of record. It is append-only: every run writes new objects
---   gs://${bucket}/raw/markets/ingest_date=YYYY-MM-DD/<run_id>.jsonl          (one line per market)
---   gs://${bucket}/raw/price_history/ingest_date=YYYY-MM-DD/<market_id>__<run_id>.json
--- and the staging views keep the latest version per market. A Kestra retry of the same
--- execution writes the same object names again, so retries never add duplicates.
+-- The lake (GCS) is the system of record. It is append-only: every write creates a new object
+--   gs://${bucket}/raw/markets/ingest_date=YYYY-MM-DD/<run_id>__<write_ts>.jsonl              (one line per market)
+--   gs://${bucket}/raw/price_history/ingest_date=YYYY-MM-DD/<market_id>__<run_id>__<write_ts>.json
+-- The write timestamp makes every name unique, so nothing is ever overwritten (not by a Kestra
+-- retry of the same execution, not by two manual runs). Retries and reruns therefore add
+-- objects; the staging views keep the latest (non-empty) record per market.
 -- The two tables below are external tables: BigQuery reads the lake directly, nothing is copied.
 
 -- One row per market record written to the lake (several rows per market across runs).

@@ -14,7 +14,9 @@ select 'snapshot_outcome_is_0_or_1', 'error', count(*)
   from marts.fct_market_snapshot where outcome not in (0, 1)
 union all
 select 'snapshot_no_lookahead', 'error', count(*)
-  from marts.fct_market_snapshot where price_ts >= horizon_ts or horizon_ts >= closed_time
+  from marts.fct_market_snapshot
+ where price_ts >= horizon_ts or decision_time is null or horizon_ts >= decision_time
+    or decision_time > closed_time
 union all
 select 'snapshot_horizon_in_allowed_set', 'error', count(*)
   from marts.fct_market_snapshot where horizon_days not in (30, 7, 1)
