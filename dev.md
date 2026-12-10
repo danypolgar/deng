@@ -1,6 +1,6 @@
 # Development guide
 
-The production pipeline (GCS + BigQuery) is set up and verified as described in the [README](README.md#7-setup-and-verification). This file covers what is only needed for development: the local PostgreSQL pipeline, running single steps, the tests, a demo of the data-quality gate and removing the cloud resources.
+The production pipeline (GCS + BigQuery) is set up and verified as described in the [README](README.md#7-setup-and-verification). This file covers what is only needed for development: the local PostgreSQL pipeline, running single steps, the tests and a demo of the data-quality gate.
 
 The local path runs the same image and the same CLI commands as production, with `STORAGE_BACKEND=postgres` (see [README section 4](README.md#4-architecture-v10-final), *Local development path*). It needs only Docker and no cloud account.
 
@@ -67,13 +67,3 @@ docker compose down -v
 ```
 
 This deletes the local PostgreSQL data and the Kestra history; the next local execution does the 30-day backfill again. GCS and BigQuery are not changed.
-
-## 6. Remove the cloud resources
-
-The bucket and the datasets are protected against accidental deletion (`force_destroy = false`, `delete_contents_on_destroy = false`), so a plain `terraform destroy` fails. Empty them first, then destroy. **This deletes all cloud data.**
-
-```bash
-gcloud storage rm -r "gs://<project-id>-polymarket-lake/**"
-for d in raw staging marts; do bq rm -r -f -d "<project-id>:$d"; done
-terraform -chdir=terraform destroy
-```

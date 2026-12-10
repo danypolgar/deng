@@ -452,7 +452,7 @@ Replace `<project-id>` with your GCP project ID.
 
 7. Check the lake: `gcloud storage ls "gs://<project-id>-polymarket-lake/raw/markets/"`.
    **Result:** one `ingest_date=YYYY-MM-DD/` folder per load day (plus the empty `ingest_date=1970-01-01/` that `init-db` creates).
-8. Do the queries below in the [BigQuery console](https://console.cloud.google.com/bigquery) or with `bq query --use_legacy_sql=false '<query>'`, and compare each result with its comment. The queries in [Results](#results-backfill-of-2026-12-09) and [`docs/analysis/early_close_check.sql`](docs/analysis/early_close_check.sql) reproduce the result tables (the numbers depend on the day of the backfill).
+8. Do the queries below in the [BigQuery console](https://console.cloud.google.com/bigquery) or with the `bq` CLI: save a query in a file and run `bq query --use_legacy_sql=false < query.sql` (a query passed as an argument fails, because `bq` reads its leading `--` comment as a flag). Compare each result with its comment. The queries in [Results](#results-backfill-of-2026-12-09) and [`docs/analysis/early_close_check.sql`](docs/analysis/early_close_check.sql) reproduce the result tables (the numbers depend on the day of the backfill).
 
 ```sql
 -- 1. Run log. Expect status = success for markets, prices, transform, dq_check.
@@ -495,7 +495,17 @@ select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTIT
 ### 7.5 Stop and reset
 
 - `docker compose down` stops the stack and keeps the data. While it is stopped, the daily schedule does not run; the next run catches up from the watermark.
-- `docker compose down -v` also deletes the Kestra execution history and the local PostgreSQL data. The GCS lake and BigQuery are not changed; to remove them, see [`dev.md`](dev.md#6-remove-the-cloud-resources).
+- `docker compose down -v` also deletes the Kestra execution history and the local PostgreSQL data. The GCS lake and BigQuery are not changed; to remove them, see [7.6](#76-remove-the-cloud-resources).
+
+### 7.6 Remove the cloud resources
+
+The bucket and the datasets are protected against accidental deletion (`force_destroy = false`, `delete_contents_on_destroy = false`), so a plain `terraform destroy` fails. Empty them first, then destroy. **This deletes all cloud data.**
+
+```bash
+gcloud storage rm -r "gs://<project-id>-polymarket-lake/**"
+for d in raw staging marts; do bq rm -r -f -d "<project-id>:$d"; done
+terraform -chdir=terraform destroy
+```
 
 ---
 
@@ -504,7 +514,7 @@ select table_name, partition_id, total_rows from marts.INFORMATION_SCHEMA.PARTIT
 ```
 .
 ├── README.md
-├── dev.md                      # development: local PostgreSQL pipeline, tests, data-quality gate demo, cloud clean-up
+├── dev.md                      # development: local PostgreSQL pipeline, tests, data-quality gate demo
 ├── docs/                       # architecture v1.0 (.mmd, rendered in README), screenshots
 │   ├── analysis/               # robustness query for the results (section 6)
 │   └── archive/                # v0.1 and v0.2 architecture (README sections + diagrams), plan, challenges
