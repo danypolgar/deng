@@ -49,7 +49,7 @@ In a perfectly calibrated market, events priced at x% happen x% of the time. Dev
 | **CLOB API** | `https://clob.polymarket.com`: historical price series per outcome token (`/prices-history?market=<token_id>&interval=max&fidelity=1440`) |
 | **Format** | JSON. Some fields (`outcomes`, `outcomePrices`, `clobTokenIds`) are JSON-encoded strings inside JSON. |
 | **Update frequency** | Markets resolve continuously. We only need **closed** markets, so a **daily** batch is sufficient. |
-| **Volume (measured)** | One 30-day backfill (measured 2026-10-24): **~8,700 closed markets** (≈ 290/day, after the API pre-filter on volume and start date), **~920 in scope**, **~97,000 daily price points** (≈ 106/market), **~2,700 snapshot rows**, **~50 MB** in PostgreSQL. 12 months would be roughly 100k markets and 1.2M price points, which is still small. |
+| **Volume (measured)** | One 30-day backfill (2026-12-09): **8,727 closed markets** (≈ 290/day, after the API pre-filter on volume and start date), **939 in scope**, **104,016 daily price points** (≈ 111/market), **2,799 snapshot rows**, **~83 MB** in the GCS lake. 12 months would be roughly 100k markets and 1.2M price points, which is still small. |
 | **Licence / terms** | Public data. We respect rate limits and do not redistribute raw dumps in this repo. |
 
 ### Example records
@@ -205,7 +205,7 @@ The production SQL is in [`transformations/sql/bigquery/`](transformations/sql/b
 ### Work that is repeated on purpose
 
 - **`dq_check` repeats the checks of `transform`.** In the flow it finds nothing new: the published tables are an exact copy of the candidates checked a second earlier, and the volume check compares the publish with itself. It stays because it verifies the result of the publish step, records its own row in `raw.ingestion_log`, and is the command for an audit at any other time (`python -m polymarket_pipeline dq-check`, e.g. after a manual change to `marts`). Cost: ~5 s.
-- **Every step runs the schema setup (`ensure_schema`) first**: `ingest_markets`, `ingest_prices` and `transform`, ~13 s each in BigQuery. This makes each step runnable on its own (a manual `docker compose run` needs no prior `init-db`) and keeps `staging.scope_settings` equal to `.env`. All statements are idempotent (`IF NOT EXISTS`, `CREATE OR REPLACE`).
+- **Every step runs the schema setup (`ensure_schema`) first**: `ingest_markets`, `ingest_prices` and `transform`, ~13 s each in BigQuery. This makes each step runnable on its own (a manual `docker compose run` needs no prior `init-db`) and keeps `staging.scope_settings` equal to the thresholds in `config.py`. All statements are idempotent (`IF NOT EXISTS`, `CREATE OR REPLACE`).
 - **Cost guard:** every BigQuery job runs with `maximum_bytes_billed` = 10 GiB (`BQ_MAX_BYTES_BILLED`, [`config.py`](ingestion/polymarket_pipeline/config.py)). BigQuery refuses, and does not bill, a query above it. Today a query reads at most ~83 MB.
 
 ### Docker setup
@@ -213,7 +213,7 @@ The production SQL is in [`transformations/sql/bigquery/`](transformations/sql/b
 | Practice | Implementation | Why |
 |---|---|---|
 | Reproducible images | Base images pinned by digest (multi-arch: arm64 and amd64). Python dependencies installed from `requirements.lock` with exact versions and `--no-deps`, checked with `pip check`. | Every reviewer and CI run gets the same bits. A new upstream release cannot break the build. |
-| Small runtime image | Multi-stage build: dependencies go into a venv in a `build` stage; only the venv, code and SQL are copied into `runtime`. The venv has no pip. | Fewer packages, less to patch, 227 MB. |
+| Small runtime image | Multi-stage build: dependencies go into a venv in a `build` stage; only the venv, code and SQL are copied into `runtime`. The venv has no pip. | Fewer packages, less to patch, ~310 MB (most of it the Google Cloud client libraries). |
 | Separate test image | `test` stage = runtime + pytest + tests, started with `docker compose run --rm test`. | Production image contains no test code or test tools. |
 | No root | Runtime runs as fixed uid/gid `10001`. Code and SQL are owned by root and read-only for that user. | A bug in the pipeline cannot change its own code. |
 | Hardened one-shot containers | `read_only: true`, `tmpfs: /tmp`, `cap_drop: [ALL]`, `no-new-privileges` for `pipeline` and `test`. | The pipeline only needs the network, the database or GCP. |
@@ -315,13 +315,13 @@ select f.prob_bucket, count(*) n, avg(f.implied_prob) priced, avg(f.outcome) hap
 | `raw.ingestion_log` | `TIMESTAMP_TRUNC(started_at, MONTH)` | – | The watermark and the run history read recent rows |
 | `raw.*` external | hive partitions `ingest_date` in the lake | – | Lets a query restrict the read to certain load days |
 
-**Monthly, not daily** partitions: one day holds only ~30–100 in-scope markets (snapshot) or a few thousand prices, so daily partitions would be tiny and close to BigQuery's partition limit after a few years of backfill. Monthly partitions still prune by period. Honest note: at the current size (2,799 snapshot rows, 104,016 daily prices) pruning saves almost nothing. The layout is chosen for a 12-month-plus backfill, which `LOOKBACK_DAYS` allows. The resulting partitions can be checked with query 8 in [7.3](#73-run-the-production-pipeline-on-google-cloud).
+**Monthly, not daily** partitions: one day holds only ~30–100 in-scope markets (snapshot) or a few thousand prices, so daily partitions would be tiny and close to BigQuery's partition limit after a few years of backfill. Monthly partitions still prune by period. Honest note: at the size of the 30-day backfill (2,799 snapshot rows, 104,016 daily prices) pruning saves almost nothing. The layout is chosen for a 12-month-plus backfill, which `LOOKBACK_DAYS` allows. The resulting partitions can be checked with query 8 in [7.3](#73-run-the-production-pipeline-on-google-cloud).
 
 The local PostgreSQL path ([`transformations/sql/`](transformations/sql/)) builds the same `raw` → `staging` → `fct_market_snapshot` → `mart_calibration_summary` chain. It does not build `dim_market` and `fct_price_daily`: those exist only in production. For the same markets, both paths give the same snapshot rows (checked on 2026-12-10: all 36 rows of the 12 markets in both databases identical, including `horizon_ts`).
 
 ### Results (backfill of 2026-12-09)
 
-What the data product answers today: 939 in-scope markets that closed between 2026-11-09 and 2026-12-09, 2,799 snapshots. **Calibration error** below is the market-weighted mean |calibration gap| over the 10 probability buckets (lower = better calibrated). It is computed from `marts.mart_calibration_summary` with the query below the tables. The Brier score mixes calibration with how decisive the prices are, so it is shown only as a second measure.
+What the data product answered after the 30-day backfill: 939 in-scope markets that closed between 2026-11-09 and 2026-12-09, 2,799 snapshots. **Calibration error** below is the market-weighted mean |calibration gap| over the 10 probability buckets (lower = better calibrated). It is computed from `marts.mart_calibration_summary` with the query below the tables. The Brier score mixes calibration with how decisive the prices are, so it is shown only as a second measure.
 
 **Does calibration improve as the end approaches? Barely.**
 
@@ -395,7 +395,7 @@ For the production pipeline on Google Cloud ([7.3](#73-run-the-production-pipeli
 - A GCP project with billing enabled, where your Google account is **Owner** (Terraform creates IAM bindings).
 - [Terraform](https://developer.hashicorp.com/terraform/install) ≥ 1.6 and the [gcloud CLI](https://cloud.google.com/sdk/docs/install) (includes `bq`).
 
-Cost: the 30-day backfill stores ~83 MB in the bucket, and one run reads ~1 GB in BigQuery. This stays within BigQuery's free tier (1 TiB of queries per month) and costs less than USD 0.01 per month in storage. Every query is capped at 10 GiB billed (`BQ_MAX_BYTES_BILLED`).
+Cost: the 30-day backfill stores ~83 MB in the bucket, and one run bills ~2 GB in BigQuery (measured: 90 jobs, 1.8 GB). A month of daily runs stays within BigQuery's free tier (1 TiB of queries per month) and costs less than USD 0.01 per month in storage. Every query is capped at 10 GiB billed (`BQ_MAX_BYTES_BILLED`).
 
 You do not need:
 
@@ -581,8 +581,8 @@ The local flow writes to PostgreSQL instead of GCP. It needs no cloud account.
 6. Keep the two inputs `window_start` and `window_end` empty.
 7. Click **Execute** again.
    **Result:** The first execution starts. This execution is the 30-day backfill.
-8. Wait 8 to 12 minutes.
-   > **Note:** `ingest_markets` takes approximately 7 minutes: Gamma cannot page back the full 30 days, so the pipeline reads the oldest days in `endDate` slices (see [Known limitations](#9-known-limitations)). `ingest_prices` takes approximately 2 to 3 minutes for approximately 1,000 price histories. Later executions are incremental and take 10 to 20 seconds.
+8. Wait approximately 6 minutes (up to 12 minutes).
+   > **Note:** `ingest_markets` takes approximately 2 minutes, or up to 7 minutes when Gamma cannot page back the full 30 days and the pipeline reads the oldest days in `endDate` slices (see [Known limitations](#9-known-limitations)). `ingest_prices` takes approximately 3 minutes for approximately 1,000 price histories. Later executions are incremental and take 10 to 20 seconds.
 9. Make sure that all 4 tasks show `SUCCESS`:
    `ingest_markets` → `ingest_prices` → `transform` → `dq_check`
 10. Optional: Open the **Logs** tab of `dq_check`.
@@ -594,8 +594,8 @@ The local flow writes to PostgreSQL instead of GCP. It needs no cloud account.
 
 1. In Kestra, open the flow **`polymarket_pipeline_gcp`** (production) or **`polymarket_pipeline`** (local).
 2. Click **Execute**.
-3. Set `window_start`. Example: `2026-10-10T00:00:00Z`.
-4. Set `window_end`. Example: `2026-10-12T00:00:00Z`.
+3. Set `window_start`. Example: `2026-12-01T00:00:00Z`.
+4. Set `window_end`. Example: `2026-12-03T00:00:00Z`. Use a window inside the loaded period: a window outside it loads new markets, and the counts in step 6 grow.
 5. Click **Execute** again.
    **Result:** The pipeline reads the markets that closed in this window again. It gets their price histories again and rebuilds the marts.
 6. Do query 5 in [7.3](#73-run-the-production-pipeline-on-google-cloud) step 11 (production) or in [7.8](#78-verify-the-local-data) (local) before and after the rerun.
@@ -615,8 +615,8 @@ Do one of these steps:
 You can run each step manually (for the production backend, see [7.3](#73-run-the-production-pipeline-on-google-cloud) step 12). The steps use the same image and the same commands as Kestra:
 
 ```bash
-docker compose run --rm pipeline python -m polymarket_pipeline ingest-markets --start 2026-10-10 --end 2026-10-12
-docker compose run --rm pipeline python -m polymarket_pipeline ingest-prices  --start 2026-10-10 --end 2026-10-12
+docker compose run --rm pipeline python -m polymarket_pipeline ingest-markets --start 2026-12-01 --end 2026-12-03
+docker compose run --rm pipeline python -m polymarket_pipeline ingest-prices  --start 2026-12-01 --end 2026-12-03
 docker compose run --rm pipeline python -m polymarket_pipeline transform
 docker compose run --rm pipeline python -m polymarket_pipeline dq-check
 ```
@@ -688,11 +688,12 @@ The numbers change with the day of the backfill.
   ```bash
   docker compose down
   ```
-- To stop and delete all data:
+  > **Note:** While the stack is stopped, the daily production schedule does not run. The next execution after a restart catches up from the watermark.
+- To stop and delete all local data:
   ```bash
   docker compose down -v
   ```
-  > **Caution:** This deletes all data. The next start does the 30-day backfill again.
+  > **Caution:** This deletes the local PostgreSQL data and the Kestra execution history. The next local execution does the 30-day backfill again. The GCS lake and BigQuery are not changed (to remove them, see [7.3](#73-run-the-production-pipeline-on-google-cloud) step 15).
 
 ---
 
@@ -742,36 +743,44 @@ The numbers change with the day of the backfill.
 
 ## 9. Known limitations
 
-- **Access from Switzerland:** Swiss ISPs (e.g. Swisscom) block `*.polymarket.com` via DNS under the Swiss Gambling Act. The pipeline works around this without a VPN:
-  - `doh.py` resolves only the two API hosts through DNS-over-HTTPS (`DOH_URL`, default Cloudflare `1.1.1.1`).
-  - TLS still checks the real `polymarket.com` certificate. If DoH is unreachable, the normal DNS is used.
-  - Tested with Swisscom DNS (`--dns 195.186.1.111`): without DoH the host resolves to the block page, with DoH the API answers.
-  - Set `DOH_URL=` (empty) in `.env` to turn it off.
-- **Single platform:** markets are one platform's view (Polymarket only). Results may not generalise to other prediction markets.
-- **Daily prices:** calibration is measured on daily prices (`fidelity=1440`), not intraday prices. A daily point is the price at 00:00 UTC, so a snapshot's price is up to ~24 h older than its horizon (column `staleness_hours`). No look-ahead: the point does not contain the trading of the day it is stamped with.
-- **The 30-day rule at its edge:** a market must be open at least 30 days before its `decision_time`. Monthly markets that run exactly 30.0 days (e.g. 46 crypto "… in November?" markets) miss it by minutes and are out of scope, also for the 7- and 1-day horizons. A market just over the limit usually has no daily price before its 30-day horizon (14 of 939), so the 30-day results lean slightly towards longer-running markets.
-- **Scheduled end vs. actual event:** horizons are measured from `decision_time`, the earlier of `endDate` and `closedTime`. `endDate` is the *scheduled* end; when the result becomes known a little later (e.g. a vote count) or earlier without an early close, a 1-day snapshot can still be partly informed or less informed than intended. Markets that close early because the event happened (e.g. "… by December 31?") are measured from their close, as they should be.
-- **Small sample:** 30 days give ~1,000 markets (crypto only ~60). Several category × horizon × bucket cells have fewer than 30 markets and should not be over-interpreted. A longer `LOOKBACK_DAYS` gives more data at the cost of a longer backfill.
-- **Narrow topic scope:** sports and every market outside politics, crypto and economics are excluded (~16% of the otherwise in-scope markets, mostly AI/tech). The category comes from a hand-maintained tag list, so a relevant market with an unmapped tag is excluded too; check `staging.stg_markets where exclusion_reason = 'out_of_scope_category'`.
-- **Gamma query timeout:** Gamma stops each query after ~2 s and answers HTTP 500. Paging newest-first by `closedTime`, it cannot get further back than ~38,000 closed markets (all volumes), which since late October 2026 is a bit less than 30 days. `gamma.py` then reads the rest of the window in 7-day `endDate` slices (from 1 year before to 2 years after the gap) and keeps the markets whose `closedTime` falls in it. A slice that also times out is read in `endDate` order. The `WARNING Gamma closedTime paging stopped at …` line in the `ingest_markets` log means this fallback ran. It is normal for a long backfill, but not certain: on 2026-12-09 a 30-day backfill reached the window start without it, with the deepest pages at 1.9 s, just under the limit. The same warning appears if the listing ends early without an error (see *Incomplete answers* in [Ingestion design](#ingestion-design)). Markets without an `endDate` (~0.4%) cannot be found by the fallback, so they are missing from the oldest part of the backfill.
-- **`fct_price_daily` includes prices after `decision_time`:** the table keeps every daily price until the close (9,085 of 104,016 rows, 8.7 %, lie after `decision_time`). These prices can already show the result. For ML features, filter on `price_ts < decision_time` from `dim_market`; `fct_market_snapshot` is not affected. `days_to_close` counts to the close, not to `decision_time`.
-- **Corrections after close:** incremental runs read markets by close time. A market that is changed after it closed (e.g. a disputed resolution) is only picked up by an explicit rerun of its window.
-- **Empty price histories:** an in-scope market whose CLOB history is empty is fetched again by the next runs, at most 3 times in total. After that it stays empty and the `in_scope_market_with_empty_price_history` warning reports it. A market that already has prices keeps them when a later fetch (e.g. a rerun) comes back empty: staging uses the latest non-empty fetch (BigQuery), and the PostgreSQL upsert keeps the old history. A shorter but non-empty answer would still replace a longer one; the pipeline cannot tell a truncated history from a corrected one.
-- **Volume check and intentional rule changes:** `snapshot_row_count_drop_over_20pct` compares with the last successful publish. A deliberate rule change that removes more than 20 % of the snapshot rows (e.g. a stricter `MIN_VOLUME_USD`) is blocked like a real data loss. There is no override switch: after checking the candidates, the operator logs the new count as a successful `transform` row in `raw.ingestion_log`, or lowers the threshold in the SQL. The check also cannot catch a slow decline below 20 % per run.
-- **Freshness depends on the schedule:** the 48 h threshold assumes the daily run. A manual backfill of an old window does not make the data fresh, and a day without any closed market would also warn (has not happened: ~290 markets close per day, 8,727 in the 30-day backfill).
-- **Full rebuild of the marts** on every run: ~1 s in PostgreSQL and ~35 s in BigQuery (mostly job overhead). We kept the full rebuild in BigQuery instead of the `MERGE` planned in v0.1 (see [section 5](#changes-from-v02-to-v10-final)). It must be revisited at about 100× the data.
-- **Append-only lake without compaction:** every run adds objects (one per market fetch), and BigQuery reads all of them through the external tables (~83 MB, ~1,000 objects after the backfill). That is fine at this size. For years of data we would load the lake into native, partitioned raw tables and compact old objects. Do **not** add an age-based delete rule to the bucket: staging keeps the latest record of every market, so deleting old objects would silently drop markets.
-- **Kestra runs locally:** the production data path runs entirely through GCP, but the orchestrator is still the Docker Compose Kestra on the developer's computer. The daily schedule runs only while that computer runs. A hosted Kestra (or Cloud Run jobs plus Cloud Scheduler) is out of scope.
-- **Credentials from a user login:** the pipeline impersonates the service account with the operator's login (no key file). If that login is revoked or expires, the pipeline stops until step 6 of [7.3](#73-run-the-production-pipeline-on-google-cloud) is repeated. An unattended deployment would run on GCP with an attached service account (no file at all).
-- **Credentials file on Linux:** task containers run as uid 10001. On macOS (Docker Desktop) the mounted file is readable. On Linux, a file with mode 600 is not, so it needs mode 644 in a private directory.
-- **Schema changes of a published table:** publishing replaces the rows of the existing `marts` tables (`DELETE` + `INSERT`), because BigQuery cannot run DDL inside a transaction. If a build view gets a new column, delete the `marts` table once (`bq rm`). The next `init-db` creates it again with the new schema.
-- **Staging views are evaluated again for every use:** `staging.stg_markets` (JSON parsing and dedup over the whole lake) is a view, so each build view and five of the checks read the lake again: ~10 scans per `transform`, most of its ~35 s. Free at 83 MB; at scale it would be materialised once per run.
-- **Terraform state is local:** `terraform.tfstate` is on the computer that ran `apply` (git-ignored). The other team member cannot change the infrastructure. A team setup keeps it in a GCS backend bucket, which has to be created before Terraform can use it.
-- **No alerting:** a failed run is visible only in the Kestra UI and in `raw.ingestion_log`. Nobody is notified, and the freshness warning only appears when the next run happens.
-- **No spending limit on the project:** the 10 GiB per-query cap limits a single query, not the monthly total. A billing budget alert needs the billing account and is not part of the Terraform code.
-- **Two SQL dialects:** the PostgreSQL and BigQuery SQL implement the same rules twice. A unit test keeps the tag map the same in both, and a comparison on 2026-12-10 gave identical snapshot rows (36 of 36, including the `decision_time` horizons) for the markets in both databases, but a rule change must be made in both files. Prices are `numeric` in PostgreSQL and `FLOAT64` in BigQuery.
-- **Local security setup (development stack):** Kestra runs as root to use the Docker socket, which gives it control over the host's Docker. Database passwords reach the task containers as Kestra environment variables, and the Kestra login is a basic-auth user from `.env`. This is acceptable for a local development setup, not for production (see [Docker setup](#docker-setup) for what we hardened).
-- **Kestra 2.0 syntax:** flow-level `pluginDefaults` and YAML anchors are not supported, so the shared task settings are repeated in each of the four tasks of each flow.
+Grouped by what they affect. The first group matters for anyone who uses the results; the others matter for running and extending the pipeline. [Possible improvements](#possible-improvements) lists what we would do about them.
+
+### Results and their interpretation
+
+- **Small sample, one platform.** 30 days give ~1,000 markets (crypto only ~60), all from Polymarket. Several category × horizon × bucket cells have fewer than 30 markets and should not be over-interpreted, and the results may not hold for other prediction markets. A longer `LOOKBACK_DAYS` gives more data at the cost of a longer backfill.
+- **Narrow topic scope.** Sports and every market outside politics, crypto and economics are excluded: in the 30-day backfill 359 markets, 28 % of the markets that pass every other rule (mostly culture, tech/AI and celebrities). The category comes from a hand-maintained tag list, so a relevant market with an unmapped tag is excluded too (`staging.stg_markets where exclusion_reason = 'out_of_scope_category'`).
+- **Scheduled end vs. actual event.** Horizons are measured from `decision_time`. `endDate` is the *scheduled* end: when the result becomes known a little later (e.g. a vote count), a 1-day snapshot can still be partly informed. Markets that close early because the event happened are measured from their close; the check in [Results](#results-backfill-of-2026-12-09) shows that measuring from the scheduled end does not change the main results.
+- **The 30-day rule at its edge.** Monthly markets that run exactly 30.0 days (e.g. 46 crypto "… in November?" markets) miss the rule by minutes and are out of scope for all horizons. A market just over the limit often has no daily price before its 30-day horizon (14 of 939), so the 30-day results lean slightly towards longer-running markets.
+- **Daily prices.** Calibration uses daily prices (`fidelity=1440`). A daily point is the price at 00:00 UTC, so a snapshot's price is up to ~24 h older than its horizon (`staleness_hours`). This adds no look-ahead: the point does not contain the trading of the day it is stamped with.
+- **`fct_price_daily` includes prices after `decision_time`.** 9,085 of 104,016 rows (8.7 %) lie between `decision_time` and the close and can already show the result. For ML features, filter on `price_ts < decision_time` from `dim_market`; `days_to_close` counts to the close. `fct_market_snapshot` is not affected.
+
+### Source data and ingestion
+
+- **Gamma query timeout.** Gamma stops each query after ~2 s (HTTP 500). Newest-first paging by `closedTime` reaches back ~38,000 closed markets, which since late October 2026 is a bit less than 30 days. `gamma.py` then reads the rest of the window in 7-day `endDate` slices (1 year before to 2 years after the gap), and a slice that also times out in `endDate` order. The log line `WARNING Gamma closedTime paging stopped at …` shows that the fallback ran (on 2026-12-09 the backfill did not need it). Markets without an `endDate` (0.2 % of the loaded markets) cannot be found by the fallback, so they are missing from the oldest part of a long backfill.
+- **Corrections after close.** Incremental runs read markets by close time. A market changed after it closed (e.g. a disputed resolution) is only picked up by an explicit rerun of its window.
+- **Empty or shortened price histories.** An in-scope market with an empty CLOB history is fetched again by the next runs, at most 3 times; after that the `in_scope_market_with_empty_price_history` warning reports it. An empty refetch never replaces existing prices, but a shorter non-empty one does: the pipeline cannot tell a truncated history from a corrected one.
+- **Access from Switzerland.** Swiss ISPs block `*.polymarket.com` via DNS (Swiss Gambling Act). `doh.py` resolves only the two API hosts through DNS-over-HTTPS (`DOH_URL`, default Cloudflare `1.1.1.1`); TLS still checks the real certificate, and the normal DNS is used if DoH is unreachable. Tested with Swisscom DNS (`--dns 195.186.1.111`). Set `DOH_URL=` (empty) to turn it off.
+
+### Data-quality checks
+
+- **Volume check vs. intentional rule changes.** `snapshot_row_count_drop_over_20pct` compares with the last successful publish, so a deliberate change that removes more than 20 % of the rows (e.g. a stricter `min_volume_usd` in `config.py`) is blocked like a data loss. There is no override switch: the operator logs the new count as a successful `transform` row in `raw.ingestion_log` or lowers the threshold in the SQL. A slow decline below 20 % per run is not caught.
+- **Freshness depends on the schedule.** The 48 h threshold assumes the daily run. A manual backfill of an old window does not count as fresh, and a day without any closed market would also warn (in the 30-day backfill at least 17 loaded markets closed every day).
+
+### Warehouse design at larger scale
+
+- **Full rebuild, repeated lake scans.** The marts are rebuilt on every run (~1 s in PostgreSQL, ~35 s in BigQuery) instead of the `MERGE` planned in v0.1 ([section 5](#changes-from-v02-to-v10-final)). `staging.stg_markets` is a view, so the build views and five checks read the lake again (~10 scans per `transform`). Free at 83 MB; at ~100× the data, materialise staging once per run and revisit `MERGE`.
+- **Append-only lake without compaction.** Every fetch adds an object (~1,000 after the backfill), and the external tables read all of them. For years of data we would load the lake into native partitioned raw tables and compact old objects. Do **not** add an age-based delete rule to the bucket: staging keeps the latest record of every market, so deleting old objects would silently drop markets.
+- **Schema changes of a published table.** Publishing replaces rows (`DELETE` + `INSERT`) because BigQuery cannot run DDL in a transaction. A new column in a build view needs an `ALTER TABLE … ADD COLUMN` in `30_marts.sql` (as done for `decision_time`) or a one-time `bq rm` of the `marts` table.
+- **Two SQL dialects.** PostgreSQL and BigQuery implement the same rules twice, so a rule change must be made in both files. A unit test keeps the tag map equal, and a comparison on 2026-12-10 gave identical snapshot rows (36 of 36) for the markets in both databases. Prices are `numeric` in PostgreSQL and `FLOAT64` in BigQuery.
+
+### Operations and security
+
+- **Kestra runs locally.** The data path is entirely in GCP, but the orchestrator is the Docker Compose Kestra on the developer's computer: the daily schedule runs only while that computer runs. A hosted Kestra (or Cloud Run jobs plus Cloud Scheduler) is out of scope.
+- **No alerting.** A failed run is visible only in the Kestra UI and in `raw.ingestion_log`. Nobody is notified, and the freshness warning only appears at the next run.
+- **Credentials from a user login.** The pipeline impersonates the service account with the operator's login (no key file). If that login is revoked or expires, the pipeline stops until step 6 of [7.3](#73-run-the-production-pipeline-on-google-cloud) is repeated. On Linux the mounted file needs mode 644 in a private directory (task containers run as uid 10001). An unattended deployment would use a service account attached to a GCP runtime, with no file at all.
+- **Terraform state is local.** `terraform.tfstate` is on the computer that ran `apply` (git-ignored), so the other team member cannot change the infrastructure. A team setup keeps it in a GCS backend bucket.
+- **No spending limit.** The 10 GiB per-query cap limits a single query, not the monthly total. A billing budget alert needs the billing account and is not in the Terraform code.
+- **Local development stack.** Kestra runs as root to use the Docker socket (control over the host's Docker), database passwords reach the task containers as Kestra environment variables, and the Kestra login is a basic-auth user from `.env`. Acceptable for local development, not for production ([Docker setup](#docker-setup) lists what we hardened). Kestra 2.0 supports neither flow-level `pluginDefaults` nor YAML anchors, so shared task settings are repeated in each task.
 
 ### Possible improvements
 
