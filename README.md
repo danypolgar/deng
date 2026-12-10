@@ -44,6 +44,7 @@ In a perfectly calibrated market, events priced at x% happen x% of the time. Dev
 | Property | Details |
 |---|---|
 | **Provider** | [Polymarket](https://polymarket.com), a blockchain-based prediction market |
+| **Provenance** | First-party data, fetched directly from Polymarket's own public APIs (no third-party mirror or dataset dump). Prices come from trades on Polymarket's order book (CLOB); outcomes are set by the market's resolution (`umaResolutionStatus`, `outcomePrices`). Every raw response is kept unchanged in the GCS lake with `run_id` and fetch time, so each curated row can be traced back to the API response it came from. |
 | **Access** | Public REST APIs. No authentication or API key is required. |
 | **Gamma API** | `https://gamma-api.polymarket.com`: market and event metadata, categories/tags, volume, dates, resolution status and final outcome prices (`/markets`, `/events`) |
 | **CLOB API** | `https://clob.polymarket.com`: historical price series per outcome token (`/prices-history?market=<token_id>&interval=max&fidelity=1440`) |
